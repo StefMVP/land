@@ -34,6 +34,7 @@ enum Scenario {
     Deploy,
     Pipeline,
     PrePushGate,
+    WakeBackoff,
 }
 
 #[derive(Debug, Parser)]
@@ -315,6 +316,42 @@ impl NotifierPort for &SimNotifier {
     }
 }
 
+/// A terminal that stays busy: the first `fail_remaining` wakes time out (retryable).
+#[derive(Debug, Default)]
+struct BusyNotifier {
+    fail_remaining: Mutex<u32>,
+    attempts: Mutex<BTreeMap<i64, u32>>,
+}
+impl NotifierPort for &BusyNotifier {
+    fn set_waiting(&self, _s: &str, _id: i64) -> bool {
+        true
+    }
+    fn clear_waiting(&self, _s: &str) -> bool {
+        true
+    }
+    fn notify_terminal(&self, sub: &Submission) -> NotificationResult {
+        if let Ok(mut a) = self.attempts.lock() {
+            *a.entry(sub.id).or_insert(0) += 1;
+        }
+        let busy = self.fail_remaining.lock().is_ok_and(|mut left| {
+            if *left > 0 {
+                *left -= 1;
+                true
+            } else {
+                false
+            }
+        });
+        NotificationResult {
+            outcome: if busy {
+                DeliveryOutcome::RetryableFailure
+            } else {
+                DeliveryOutcome::Delivered
+            },
+            detail: if busy { "timed out" } else { "sim" }.to_owned(),
+        }
+    }
+}
+
 impl ClockPort for &SimClock {
     fn now(&self) -> f64 {
         ClockPort::now(*self)
@@ -463,6 +500,117 @@ fn run_lifecycle(seed: u64) -> u8 {
     }
 
     emit(&json!({"event": "pass", "scenario": "lifecycle", "seed": seed, "subs": all_ids.len()}));
+    0
+}
+
+/// A busy terminal must not cost a wake attempt on every daemon step: after a retryable
+/// failure the engine waits `NOTIFY_RETRY_BACKOFF_SECONDS`, then delivers exactly once.
+#[allow(clippy::too_many_lines)]
+fn run_wake_backoff(seed: u64) -> u8 {
+    let mut rng = Rng::new(seed);
+    let Ok(tmp) = tempfile::tempdir() else {
+        return 2;
+    };
+    let clock = SimClock::new(5000.0);
+    let git = SimGit::new(BTreeSet::new());
+    let verifier = SimVerifier {
+        bad_markers: BTreeSet::new(),
+        runs: Mutex::new(0),
+    };
+    let busy_rounds = 1 + u32::try_from(rng.range(3)).unwrap_or(0);
+    let notifier = BusyNotifier {
+        fail_remaining: Mutex::new(busy_rounds),
+        attempts: Mutex::new(BTreeMap::new()),
+    };
+    let Ok(engine) = LandEngine::new(
+        make_cfg(tmp.path(), 0.0),
+        &git,
+        &verifier,
+        SimPreSubmit,
+        SimSigner,
+        &notifier,
+        &clock,
+    ) else {
+        return 2;
+    };
+    let sha = format!("good-wake-{seed}");
+    let rf = format!("refs/land/sub/{sha}");
+    git.add_ref(&rf);
+    let Ok(id) = engine.db.enqueue(&EnqueueParams {
+        commit_sha: &sha,
+        source_ref: &rf,
+        agent: "sim",
+        title: &sha,
+        proof_ref: "",
+        lane: "default",
+        priority: 0,
+        notify_session: "busy-session",
+        now: clock.now(),
+    }) else {
+        return 2;
+    };
+    if engine.drain(10).is_err() {
+        return 2;
+    }
+
+    let attempts = |n: &BusyNotifier| {
+        n.attempts
+            .lock()
+            .map_or(0, |a| a.get(&id).copied().unwrap_or(0))
+    };
+    // drain() runs many steps at one clock time; each step flushes wakes.
+    if attempts(&notifier) != 1 {
+        return fail_invariant(
+            "wake_backoff_limits_attempts",
+            &format!(
+                "{} wake attempts during one drain (expected 1)",
+                attempts(&notifier)
+            ),
+        );
+    }
+    for round in 1..=busy_rounds {
+        // Many daemon ticks inside the backoff window: no new attempt.
+        let before = attempts(&notifier);
+        for _ in 0..20 {
+            clock.advance(2.0);
+            if engine.flush_notifications().is_err() {
+                return 2;
+            }
+        }
+        if attempts(&notifier) != before {
+            return fail_invariant(
+                "wake_backoff_limits_attempts",
+                &format!(
+                    "round {round}: {} attempts inside the backoff window (expected {before})",
+                    attempts(&notifier)
+                ),
+            );
+        }
+        clock.advance(land_core::engine::NOTIFY_RETRY_BACKOFF_SECONDS);
+        if engine.flush_notifications().is_err() {
+            return 2;
+        }
+    }
+
+    let Ok(Some(sub)) = engine.db.get_submission(id) else {
+        return 2;
+    };
+    if sub.notified_at.is_none() {
+        return fail_invariant("wake_delivered_after_busy", "wake never marked delivered");
+    }
+    let total = attempts(&notifier);
+    if total != busy_rounds + 1 {
+        return fail_invariant(
+            "wake_attempts_bounded",
+            &format!(
+                "{total} attempts for {busy_rounds} busy rounds (expected {})",
+                busy_rounds + 1
+            ),
+        );
+    }
+    emit(
+        &json!({"event": "pass", "scenario": "wake-backoff", "seed": seed, "busy_rounds": busy_rounds}),
+    );
     0
 }
 
@@ -927,6 +1075,7 @@ fn main() -> ExitCode {
         Scenario::Deploy => run_deploy(args.seed),
         Scenario::Pipeline => run_pipeline(args.seed),
         Scenario::PrePushGate => run_pre_push_gate(args.seed),
+        Scenario::WakeBackoff => run_wake_backoff(args.seed),
     };
     ExitCode::from(code)
 }

@@ -4,3 +4,4 @@ pub mod daemon;
 pub mod doctor;
 pub mod init_repo;
 pub mod ipc;
+pub mod lint;

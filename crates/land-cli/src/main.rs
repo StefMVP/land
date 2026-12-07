@@ -21,7 +21,8 @@ use land_core::domain::{
 use land_core::engine::{LandEngine, RECEIPT_NOTES_REF, SubmitOptions};
 use land_core::ports::{ClockPort, GitPort, ReceiptSignerPort, SystemClock};
 use land_core::registry::{
-    RepoRegistry, is_default_state_dir, load_config, resolve_state_dir, resolve_state_dir_for_repo,
+    Registration, RepoRegistry, ensure_registered, is_default_state_dir, load_config,
+    resolve_state_dir, resolve_state_dir_for_repo,
 };
 use land_daemon::daemon::{LandDaemon, run_single_repo_daemon};
 use land_daemon::doctor::{collect_doctor, prune_stale_refs};
@@ -91,10 +92,14 @@ enum Commands {
         no_pre_submit: bool,
         #[arg(long)]
         public: bool,
+        /// Register in the landd registry. This is the default when the registry file exists.
         #[arg(long)]
         register: bool,
         #[arg(long)]
         install_service: bool,
+        /// Do not register with landd, even when this machine runs it.
+        #[arg(long, conflicts_with_all = ["register", "install_service"])]
+        local_only: bool,
         #[arg(long)]
         registry: Option<PathBuf>,
         #[arg(long)]
@@ -349,6 +354,7 @@ fn run_cli(cli: Cli) -> Result<u8> {
             public,
             register,
             install_service,
+            local_only,
             registry,
             socket,
         } => {
@@ -359,7 +365,14 @@ fn run_cli(cli: Cli) -> Result<u8> {
             };
             let daemon_mode = if install_service {
                 DaemonInstallMode::RegisterAndInstallService
-            } else if register {
+            } else if register
+                || (!local_only
+                    && registry
+                        .clone()
+                        .unwrap_or_else(RepoRegistry::default_path)
+                        .is_file())
+            {
+                // A repo that this machine's landd does not know never drains.
                 DaemonInstallMode::RegisterInLandd
             } else {
                 DaemonInstallMode::LocalOnly
@@ -440,6 +453,13 @@ fn run_cli(cli: Cli) -> Result<u8> {
                 Err(e) => return Err(e.into()),
             };
 
+            // A queue missing from the landd registry never drains: register it now.
+            let daemon = ensure_registered(&RepoRegistry::default_path(), &resolved_state)
+                .unwrap_or(Registration::NoDaemon);
+            if daemon == Registration::Added {
+                let _ = ping_sync(&RepoRegistry::default_socket_path(), &IpcRequest::Reload);
+            }
+
             // Instant wakeup ping to multi-repo landd if online (graceful no-op if offline).
             let _ = ping_sync(
                 &RepoRegistry::default_socket_path(),
@@ -453,11 +473,16 @@ fn run_cli(cli: Cli) -> Result<u8> {
             }
             let row = engine.db.get_submission(sub_id)?;
             let ns = row.map(|r| r.notify_session).unwrap_or_default();
-            emit_compact(&json!({
+            let mut out = json!({
                 "submission_id": sub_id,
                 "status": "queued",
                 "notify_session": ns,
-            }));
+                "daemon": daemon.as_str(),
+            });
+            if daemon == Registration::NoDaemon {
+                out["hint"] = json!("no landd on this machine: run `land run` to drain the queue");
+            }
+            emit_compact(&out);
             Ok(0)
         }
         Commands::Status {

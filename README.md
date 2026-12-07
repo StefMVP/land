@@ -49,7 +49,9 @@ $ land verify-receipt main
 {"batch_id":1,"ok":true,"reason":"ok","tree_sha":"022807699b9f41d873bb24aae57d9e2b9bf607d3"}
 ```
 
-`land init` is safe to run again. It repairs the config, mirror, signing key and daemon registration. Use `--register` to add the repo to `landd` without installing the systemd user unit.
+`land init` is safe to run again. It repairs the config, mirror, signing key and daemon registration. When this machine runs `landd` (the registry file `~/.config/land/repos.toml` exists), `land init` and `land submit` add the repo to it. A queue that `landd` does not know never drains. Use `--local-only` to skip this, and `land run` to drain the queue by hand.
+
+`land doctor` exits 1 when it finds a problem: a queue that waits with no batch running, wakes that are not delivered, a land check that runs `bun run` or `npm run` with no install step (verify runs in a fresh worktree), or a `landd` unit that runs a build output from a checkout.
 
 ## Compared with other tools
 
@@ -95,7 +97,7 @@ land works with no other tool installed. Each adapter is used only when its bina
 |---|---|---|
 | `fleet` | `verify_adapter: "fleet"` runs verify through `fleet job run` | Verify runs as a local shell command |
 | `repo-guard` | `pre_push_gate` checks the batch before the push | The gate passes with no check |
-| `hc` | Tells the submitting session when its commit lands | No notification is sent |
+| `hc` | Tells the submitting session when its commit lands. A call that takes more than 10 s stops, and the wake retries after 60 s, so a busy session never stalls the queue. | No notification is sent |
 
 </details>
 

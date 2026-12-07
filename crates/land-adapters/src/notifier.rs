@@ -1,6 +1,7 @@
 //! Optional terminal wait-label and wake notification adapters (`fleet signal` + `hc`).
 
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use land_core::domain::{Submission, SubmissionStatus};
 use land_core::ports::{DeliveryOutcome, NotificationResult, NotifierPort};
@@ -28,11 +29,45 @@ pub fn current_notify_session() -> String {
     String::new()
 }
 
+/// Upper bound for one wake transport call. A busy or hung terminal must not stall a repo
+/// actor: on timeout the child is killed and the wake stays pending for the next flush.
+const NOTIFY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Exit code for a transport call that hit [`NOTIFY_TIMEOUT`] (same as coreutils `timeout`).
+const TIMED_OUT: i32 = 124;
+
 fn run_cmd(bin: &str, args: &[&str]) -> (i32, String) {
     let Some(path) = which_bin(bin) else {
         return (127, format!("{bin} not found"));
     };
-    match Command::new(path).args(args).output() {
+    run_path_with_timeout(&path, args, NOTIFY_TIMEOUT)
+}
+
+fn run_path_with_timeout(path: &std::path::Path, args: &[&str], limit: Duration) -> (i32, String) {
+    let mut child = match Command::new(path)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(e) => return (127, e.to_string()),
+    };
+    let deadline = Instant::now() + limit;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return (TIMED_OUT, format!("timed out after {}s", limit.as_secs()));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+            Err(e) => return (127, e.to_string()),
+        }
+    }
+    match child.wait_with_output() {
         Ok(out) => {
             let text = format!(
                 "{}\n{}",
@@ -144,6 +179,14 @@ impl NotifierPort for CompositeNotifier {
                     detail: out,
                 };
             }
+            if rc == TIMED_OUT {
+                // `fleet signal` may have reached the terminal: retry on the next flush
+                // instead of sending a second wake through `hc send`.
+                return NotificationResult {
+                    outcome: DeliveryOutcome::RetryableFailure,
+                    detail: out,
+                };
+            }
         }
 
         if which_bin("hc").is_some() {
@@ -168,5 +211,34 @@ impl NotifierPort for CompositeNotifier {
             outcome: DeliveryOutcome::RetryableFailure,
             detail: "no_wake_transport".to_owned(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hung_transport_is_killed_at_the_timeout() {
+        let start = Instant::now();
+        let (rc, out) = run_path_with_timeout(
+            std::path::Path::new("/bin/sleep"),
+            &["30"],
+            Duration::from_millis(200),
+        );
+        assert_eq!(rc, TIMED_OUT);
+        assert!(out.contains("timed out"));
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn fast_transport_returns_exit_code_and_output() {
+        let (rc, out) = run_path_with_timeout(
+            std::path::Path::new("/bin/sh"),
+            &["-c", "echo delivered; exit 3"],
+            Duration::from_secs(5),
+        );
+        assert_eq!(rc, 3);
+        assert!(out.contains("delivered"));
     }
 }

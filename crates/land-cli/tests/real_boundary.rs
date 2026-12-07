@@ -28,8 +28,19 @@ fn run_git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
-fn run_land(args: &[&str], env: &[(&str, &str)]) -> (i32, String, String) {
+/// A `land` command that never touches the developer's landd. A missing registry file
+/// means "no daemon here", so `init` and `submit` stay local. Tests that need a registry
+/// pass `--registry` or override `LAND_REGISTRY`.
+fn land_cmd() -> Command {
+    let isolated = std::env::temp_dir().join(format!("land-test-{}", std::process::id()));
     let mut cmd = Command::new(land_bin());
+    cmd.env("LAND_REGISTRY", isolated.join("repos.toml"))
+        .env("LAND_SOCKET", isolated.join("landd.sock"));
+    cmd
+}
+
+fn run_land(args: &[&str], env: &[(&str, &str)]) -> (i32, String, String) {
+    let mut cmd = land_cmd();
     cmd.args(args).env("LAND_DISABLE_NOTIFY", "1");
     for (k, v) in env {
         cmd.env(k, v);
@@ -304,7 +315,7 @@ fn multi_repo_landd_instant_wake_top_doctor_and_exclusive_lock() {
     }
 
     // Spawn real multi-repo `land daemon`
-    let child = Command::new(land_bin())
+    let child = land_cmd()
         .args(["daemon", "--registry", &reg_s, "--socket", &sock_s])
         .env("LAND_DISABLE_NOTIFY", "1")
         .stdout(Stdio::null())
@@ -732,7 +743,7 @@ fn worktree_auto_discovers_state_dir_and_repo_flag_works_consistently() {
 
     // 3. Running `land` from inside linked_wt without --state-dir or --repo works seamlessly
     make_commit(&linked_wt, "wt.txt", "from worktree\n", "worktree commit");
-    let sub_out = Command::new(land_bin())
+    let sub_out = land_cmd()
         .current_dir(&linked_sub)
         .args(["submit"])
         .env("LAND_DISABLE_NOTIFY", "1")
@@ -750,7 +761,7 @@ fn worktree_auto_discovers_state_dir_and_repo_flag_works_consistently() {
 
     // 4. Running from an unrelated directory with `--repo <linked_wt>` (no `--state-dir`)
     let run_from_tmp = |args: &[&str]| -> (i32, String, String) {
-        let out = Command::new(land_bin())
+        let out = land_cmd()
             .current_dir(tmp.path())
             .args(args)
             .env("LAND_DISABLE_NOTIFY", "1")

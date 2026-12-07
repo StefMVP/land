@@ -13,6 +13,7 @@ use land_git::CliGitAdapter;
 use serde::Serialize;
 
 use crate::ipc::{IpcRequest, IpcResponse, ping_sync};
+use crate::lint;
 
 /// Per-repo health and queue snapshot for `land top` / `land doctor`.
 #[derive(Debug, Clone, Serialize)]
@@ -49,6 +50,8 @@ pub struct DoctorReport {
     pub daemon_uptime_seconds: Option<u64>,
     pub adapters: Vec<AdapterCheck>,
     pub repos: Vec<RepoHealth>,
+    /// Machine-level findings, such as a fragile `landd` unit.
+    pub findings: Vec<String>,
     pub total_findings: usize,
 }
 
@@ -102,7 +105,18 @@ pub fn collect_doctor(registry_path: &Path, socket_path: &Path) -> Result<Doctor
         if entry.enabled && !locked {
             findings.push("no active daemon lock on .land/daemon.lock".to_owned());
         }
-        let checks_toml = entry.repo_path.join("checks.toml").is_file();
+        let checks_path = entry.repo_path.join("checks.toml");
+        let checks_toml = checks_path.is_file();
+        if let (Ok(text), Ok(cfg)) = (
+            std::fs::read_to_string(&checks_path),
+            load_config(&entry.state_dir),
+        ) {
+            findings.extend(lint::checks_without_install(
+                &text,
+                &cfg.verify_cmd,
+                cfg.no_ephemeral_worktree,
+            ));
+        }
 
         let (
             queued,
@@ -147,6 +161,21 @@ pub fn collect_doctor(registry_path: &Path, socket_path: &Path) -> Result<Doctor
                         if verifying_n > 0 && !locked {
                             findings.push(format!("{verifying_n} stuck verifying submissions"));
                         }
+                        let now = unix_now();
+                        let queued_at: Vec<f64> = db
+                            .next_queued(10_000, None, &[])
+                            .unwrap_or_default()
+                            .iter()
+                            .map(|s| s.submitted_at)
+                            .collect();
+                        findings.extend(lint::stalled_queue(now, &queued_at, verifying_n));
+                        let wakes_at: Vec<f64> = db
+                            .pending_notifications()
+                            .unwrap_or_default()
+                            .iter()
+                            .map(|s| s.updated_at)
+                            .collect();
+                        findings.extend(lint::stalled_wakes(now, &wakes_at));
                         (
                             queued_n,
                             verifying_n,
@@ -189,14 +218,39 @@ pub fn collect_doctor(registry_path: &Path, socket_path: &Path) -> Result<Doctor
         });
     }
 
+    let findings: Vec<String> = std::fs::read_to_string(landd_unit_path())
+        .ok()
+        .and_then(|unit| lint::fragile_service_exec(&unit))
+        .into_iter()
+        .collect();
+    total_findings += findings.len();
+
     Ok(DoctorReport {
         daemon_online,
         daemon_pid,
         daemon_uptime_seconds,
         adapters,
         repos,
+        findings,
         total_findings,
     })
+}
+
+fn unix_now() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64())
+}
+
+fn landd_unit_path() -> PathBuf {
+    let config = std::env::var("XDG_CONFIG_HOME")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map_or_else(
+            || PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".config"),
+            PathBuf::from,
+        );
+    config.join("systemd/user/landd.service")
 }
 
 /// Safely prune stale `refs/land/sub/*` refs across all registered mirrors (never touches queued/verifying refs).

@@ -106,6 +106,67 @@ impl RepoRegistry {
     }
 }
 
+/// Daemon registration state of one repo after [`ensure_registered`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Registration {
+    /// The registry already listed the repo.
+    Registered,
+    /// The repo was missing and is now in the registry.
+    Added,
+    /// This machine has no landd registry: the queue drains only with `land run`.
+    NoDaemon,
+}
+
+impl Registration {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Registered => "registered",
+            Self::Added => "auto_registered",
+            Self::NoDaemon => "no_daemon",
+        }
+    }
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    a == b
+        || matches!(
+            (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+            (Ok(x), Ok(y)) if x == y
+        )
+}
+
+/// Make sure landd drains `state_dir` when this machine runs landd.
+///
+/// A queue that is not in the registry never drains, and nothing reports it. When the
+/// registry file exists, add the repo (idempotent). When it does not exist, report
+/// [`Registration::NoDaemon`] and leave the machine unchanged.
+pub fn ensure_registered(registry_path: &Path, state_dir: &Path) -> Result<Registration> {
+    if !registry_path.is_file() {
+        return Ok(Registration::NoDaemon);
+    }
+    let mut reg = RepoRegistry::load(registry_path)?;
+    if reg.repos.iter().any(|r| same_path(&r.state_dir, state_dir)) {
+        return Ok(Registration::Registered);
+    }
+    let repo_path = state_dir
+        .parent()
+        .map_or_else(|| state_dir.to_path_buf(), Path::to_path_buf);
+    let name = repo_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("repo")
+        .to_owned();
+    reg.upsert(RepoEntry {
+        name,
+        repo_path,
+        state_dir: state_dir.to_path_buf(),
+        enabled: true,
+        poll_seconds_ms: default_poll_seconds(),
+    });
+    reg.save(registry_path)?;
+    Ok(Registration::Added)
+}
+
 /// Return true when `state_dir` was left at the default `.land` value.
 pub fn is_default_state_dir(state_dir: &Path) -> bool {
     state_dir == Path::new(".land") || state_dir == Path::new("./.land")
@@ -194,4 +255,35 @@ pub fn load_config(state_dir: &Path) -> Result<LandConfig> {
         .map_err(|e| LandError::NotFound(format!("cannot read {}: {e}", cfg_path.display())))?;
     let cfg: LandConfig = serde_json::from_str(&raw)?;
     Ok(cfg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_registry_file_means_no_daemon_and_no_write() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let reg = dir.path().join("repos.toml");
+        let state = dir.path().join("app/.land");
+        assert_eq!(ensure_registered(&reg, &state)?, Registration::NoDaemon);
+        assert!(!reg.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn missing_repo_is_added_once() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let reg = dir.path().join("repos.toml");
+        RepoRegistry::default().save(&reg)?;
+        let state = dir.path().join("app/.land");
+        assert_eq!(ensure_registered(&reg, &state)?, Registration::Added);
+        assert_eq!(ensure_registered(&reg, &state)?, Registration::Registered);
+        let loaded = RepoRegistry::load(&reg)?;
+        assert_eq!(loaded.repos.len(), 1);
+        assert_eq!(loaded.repos[0].name, "app");
+        assert_eq!(loaded.repos[0].repo_path, dir.path().join("app"));
+        assert!(loaded.repos[0].enabled);
+        Ok(())
+    }
 }

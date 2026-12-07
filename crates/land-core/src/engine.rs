@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use serde_json::json;
@@ -45,7 +45,13 @@ pub struct LandEngine<G, V, P, S, N, C> {
     pub pre_push_gate: Arc<dyn PrePushGatePort>,
     pub key_path: PathBuf,
     pub pub_key_path: PathBuf,
+    /// Earliest clock time for the next wake attempt per submission after a retryable
+    /// failure. Keeps a busy terminal from costing a transport timeout on every step.
+    notify_retry_after: Mutex<BTreeMap<i64, f64>>,
 }
+
+/// Seconds to wait before the next wake attempt after a retryable delivery failure.
+pub const NOTIFY_RETRY_BACKOFF_SECONDS: f64 = 60.0;
 
 impl<G, V, P, S, N, C> std::fmt::Debug for LandEngine<G, V, P, S, N, C> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -89,6 +95,7 @@ where
             pre_push_gate: Arc::new(NoopPrePushGate),
             key_path,
             pub_key_path,
+            notify_retry_after: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -164,7 +171,22 @@ where
     pub fn flush_notifications(&self) -> Result<usize> {
         let mut delivered = 0usize;
         for sub in self.db.pending_notifications()? {
+            let now = self.clock.now();
+            let due = self
+                .notify_retry_after
+                .lock()
+                .map_or(true, |m| m.get(&sub.id).is_none_or(|at| now >= *at));
+            if !due {
+                continue;
+            }
             let res = self.notifier.notify_terminal(&sub);
+            if let Ok(mut m) = self.notify_retry_after.lock() {
+                if res.outcome.should_mark_notified() {
+                    m.remove(&sub.id);
+                } else {
+                    m.insert(sub.id, self.clock.now() + NOTIFY_RETRY_BACKOFF_SECONDS);
+                }
+            }
             if res.outcome.should_mark_notified() {
                 self.db.mark_notified(sub.id, self.clock.now())?;
                 delivered += 1;
