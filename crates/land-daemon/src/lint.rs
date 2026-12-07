@@ -112,10 +112,18 @@ pub fn fragile_service_exec(unit: &str) -> Option<String> {
         .map(str::trim)
         .find_map(|l| l.strip_prefix("ExecStart="))?;
     let bin = exec.split_whitespace().next().unwrap_or("");
-    let fragile = bin.contains("/target/release/") || bin.contains("/target/debug/");
-    fragile.then(|| {
-        format!(
+    let is_build = |p: &str| p.contains("/target/release/") || p.contains("/target/debug/");
+    if is_build(bin) {
+        return Some(format!(
             "landd.service runs a build output ({bin}); point ExecStart at an installed binary such as ~/.local/bin/land"
+        ));
+    }
+    // A symlink into a checkout is as fragile as the checkout path itself.
+    let resolved = std::fs::canonicalize(bin).ok()?;
+    let resolved = resolved.to_string_lossy();
+    is_build(&resolved).then(|| {
+        format!(
+            "landd.service runs {bin}, a link to a build output ({resolved}); install a copy instead of a link"
         )
     })
 }
@@ -123,6 +131,24 @@ pub fn fragile_service_exec(unit: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn service_binary_linked_into_a_checkout_is_flagged() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let build = dir.path().join("src/land/target/release");
+        std::fs::create_dir_all(&build)?;
+        std::fs::write(build.join("land"), "")?;
+        let link = dir.path().join("land");
+        std::os::unix::fs::symlink(build.join("land"), &link)?;
+        let unit = format!("[Service]\nExecStart={} daemon\n", link.display());
+        let finding = fragile_service_exec(&unit).unwrap_or_default();
+        assert!(finding.contains("a link to a build output"), "{finding}");
+        let copy = dir.path().join("copy");
+        std::fs::write(&copy, "")?;
+        let unit = format!("[Service]\nExecStart={} daemon\n", copy.display());
+        assert_eq!(fragile_service_exec(&unit), None);
+        Ok(())
+    }
 
     #[test]
     fn queue_stall_needs_age_and_no_running_batch() {
