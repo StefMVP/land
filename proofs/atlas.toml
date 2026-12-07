@@ -1,0 +1,13 @@
+[[model]]
+kind = "tla"
+module = "LandQueue"
+safe = "LandQueue.cfg"
+unsafe = "LandQueue_unsafe.cfg"
+runner = "scripts/run-tlc-proofs.sh"
+
+[[model]]
+kind = "tla"
+module = "DeployEngine"
+safe = "DeployEngine.cfg"
+unsafe = "DeployEngine_unsafe.cfg"
+runner = "scripts/run-tlc-proofs.sh"

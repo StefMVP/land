@@ -1,0 +1,30 @@
+[package]
+name = "land-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "land"
+path = "src/main.rs"
+
+[[bin]]
+name = "land-sim"
+path = "src/bin/land_sim.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+land-adapters.workspace = true
+land-core.workspace = true
+land-daemon.workspace = true
+land-git.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

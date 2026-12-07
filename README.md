@@ -1,0 +1,136 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/readme/banner-dark.webp">
+  <img src="docs/readme/banner-light.webp" width="100%" alt="Six commits as pull requests need 12 test runs and 3 rebases. With land the same six land in 2 batched test runs">
+</picture>
+
+# land
+
+A merge queue for trunk. One Rust daemon on your machine batches your commits, tests them once, signs a receipt and pushes.
+
+## Why land
+
+- **Trunk, not pull requests.** You submit a commit. land tests it on top of the latest trunk and pushes it.
+- **One test run per batch.** Submissions that arrive together merge in memory and share one verify run. A failed batch bisects, so only the bad commit is rejected.
+- **Fast local verify.** A bare mirror keeps fetches small. On Btrfs, each verify worktree is an O(1) subvolume snapshot.
+- **Signed proof of each landing.** Each landed batch gets an Ed25519 `SSHSIG` receipt as a git note. `land verify-receipt` checks it against the tree.
+- **Trunk never moves under you.** The push uses `--force-with-lease` and sends trunk and receipt notes in one atomic push.
+- **No external service.** One binary, one SQLite file per repo, one `landd` daemon for all repos. Deploy and rollback are optional.
+
+## How it works
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/readme/flow-dark.webp">
+  <source media="(prefers-color-scheme: light)" srcset="docs/readme/flow-light.webp">
+  <img src="docs/readme/flow-light.webp" alt="land submit and the queue feed one verify run in landd. A passing batch is signed and pushed. A failing batch is split and the bad commit is rejected." width="100%">
+</picture>
+
+`land submit` pushes your commit to a ref in the local bare mirror and wakes `landd` through a Unix socket. `landd` collects submissions for a short coalesce window, merges them in memory with `git merge-tree`, and runs your verify command once in an ephemeral worktree. When the batch passes, `landd` signs a receipt and pushes. When it fails, `landd` splits the batch, rejects the bad commit and requeues the rest.
+
+## Quick start
+
+You need Rust 1.89 or later, Git and OpenSSH (`ssh-keygen`). Linux with systemd is the main target.
+
+```sh
+cargo install --path crates/land-cli
+
+cd your-repo
+land init --remote git@github.com:acme/shop.git --verify-cmd "./scripts/test.sh" --install-service
+
+land submit                 # queue HEAD
+land status                 # queue metrics and recent submissions
+land top                    # all repos, daemon health
+land verify-receipt main    # check the signed receipt on trunk
+```
+
+```text
+$ land wait 2
+{"landed_sha":"7c8125433739ee942f1d14a2ee3f7aa4733cb780","reason":"","status":"landed","submission_id":2}
+$ land verify-receipt main
+{"batch_id":1,"ok":true,"reason":"ok","tree_sha":"022807699b9f41d873bb24aae57d9e2b9bf607d3"}
+```
+
+`land init` is safe to run again. It repairs the config, mirror, signing key and daemon registration. Use `--register` to add the repo to `landd` without installing the systemd user unit.
+
+## Compared with other tools
+
+| | Pull request needed | Runs on | Batched verify | Signed landing receipt | Review UI |
+|---|---|---|---|---|---|
+| **land** | No | Your machine | Yes | Yes | No |
+| [GitHub merge queue](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue) | Yes | GitHub | Yes | No | Yes |
+| [Mergify](https://docs.mergify.com/merge-queue/) | Yes | Hosted service | Yes | No | Yes |
+| [bors-ng](https://github.com/bors-ng/bors-ng) (archived) | Yes | Self-hosted app | Yes | No | Yes |
+
+Use land when people or agents commit straight to trunk and you want each landing tested and signed. Use a pull request queue when code review in a web UI is part of each merge.
+
+## Configure
+
+`land init` writes `.land/config.json`. It also writes absolute paths for the mirror, queue database and signing key. Comments are for this page only.
+
+```jsonc
+{
+  "remote_url": "git@github.com:acme/shop.git",
+  "branch": "main",
+  "verify_cmd": "./scripts/test.sh",        // runs once per batch
+  "pre_submit_cmd": "./scripts/lint.sh",    // runs in `land submit`
+  "max_batch": 6,                           // submissions per batch
+  "batch_coalesce_seconds": 3.0,            // wait for more submissions
+  "verify_adapter": "local",                // "local" or "fleet"
+  "pre_push_gate": "private",               // "disabled", "private" or "strict_public"
+  "deploy": {                               // optional
+    "env": "staging",
+    "build_cmd": "./scripts/build.sh",
+    "release_cmd": "./scripts/release.sh",
+    "coalesce_seconds": 30.0,               // build only the latest landed SHA
+    "max_failures": 3                       // stop after 3 failed deploys in a row
+  }
+}
+```
+
+<details>
+<summary><b>Optional adapters</b></summary>
+
+land works with no other tool installed. Each adapter is used only when its binary is on `PATH`.
+
+| Adapter | Used for | When it is absent |
+|---|---|---|
+| `fleet` | `verify_adapter: "fleet"` runs verify through `fleet job run` | Verify runs as a local shell command |
+| `repo-guard` | `pre_push_gate` checks the batch before the push | The gate passes with no check |
+| `hc` | Tells the submitting session when its commit lands | No notification is sent |
+
+</details>
+
+<details>
+<summary><b>Deploy and rollback</b></summary>
+
+```sh
+land deploy --env staging --build-cmd ./scripts/build.sh --release-cmd ./scripts/release.sh --daemon
+land deploys
+land rollback --env staging --release-cmd ./scripts/release.sh
+```
+
+The deploy worker builds the latest landed SHA and skips older ones. `land rollback` releases the previous succeeded build manifest, with no rebuild.
+
+</details>
+
+<details>
+<summary><b>Security and verification</b></summary>
+
+- **Receipts.** `ssh-keygen -Y sign` with namespace `land-receipt-v1` signs each batch receipt. The receipt is stored in `refs/notes/land-receipts` and records the base, commit and tree SHAs.
+- **Push.** `git push --atomic --force-with-lease` updates trunk only when it still points at the verified base.
+- **Code.** All crates set `unsafe_code = "forbid"`. Clippy denies `unwrap`, `expect` and `panic`. `cargo-deny` checks licenses and advisories.
+- **Models.** The TLA+ models `proofs/LandQueue.tla` and `proofs/DeployEngine.tla` check queue safety, cancel and ref cleanup, and deploy state transitions. Run `scripts/run-tlc-proofs.sh`.
+- **Simulation.** `sim.toml` runs 5 seeded `sim-check` scenarios (`lifecycle`, `coalesce`, `deploy`, `pipeline`, `pre-push-gate`). Each scenario has guard-off mutant patches that the run must catch.
+- **Property tests.** `ephyra-labs/` runs coverage-guided property tests against the core state machines.
+
+</details>
+
+## Develop
+
+```sh
+cargo test --workspace
+cargo clippy --workspace --all-targets
+```
+
+## License
+
+[MIT](LICENSE)

@@ -1,0 +1,11 @@
+diff --git a/crates/land-core/src/engine.rs b/crates/land-core/src/engine.rs
+index 1111111..2222222 100644
+--- a/crates/land-core/src/engine.rs
++++ b/crates/land-core/src/engine.rs
+@@ -186,6 +186,7 @@ impl<G, V, P, S, N, C> LandEngine<G, V, P, S, N, C>
+     /// Seconds to wait for burst arrivals before sealing a partial normal-priority batch.
+     pub fn coalesce_wait(&self, lane: Option<&str>) -> Result<f64> {
++        if true { return Ok(0.0); }
+         let base_window = self.config.batch_coalesce_seconds;
+         if base_window <= 0.0 {
+             return Ok(0.0);

@@ -1,0 +1,932 @@
+//! Deterministic seeded simulator for `sim-check` covering `land-core` state machines and invariants.
+//!
+//! Scenarios:
+//! - `lifecycle`: crash recovery, circuit breaker, idempotent wake, no double-land, cancel, ref pruning
+//! - `coalesce`: burst coalescing batching, starvation cap, high-priority bypass
+//! - `deploy`: deploy crash recovery, max-failure cap, zero-build rollback to previous manifest
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
+
+use clap::{Parser, ValueEnum};
+use land_core::deploy::DeployEngine;
+use land_core::domain::{
+    BatchAssembly, DeployEvent, DeployStatus, LandConfig, PrePushGateMode, PriorityTier, Result,
+    StepEvent, Submission, SubmissionStatus, VerifyAdapterKind,
+};
+use land_core::engine::LandEngine;
+use land_core::ports::{
+    BuildResult, BuilderPort, ClockPort, DeliveryOutcome, GitPort, NotificationResult,
+    NotifierPort, PrePushGatePort, PrePushGateRequest, PrePushGateResult, PreSubmitPort,
+    PreSubmitResult, PushOutcome, ReceiptSignerPort, ReleaseResult, ReleaserPort, VerifierPort,
+    VerifyRequest, VerifyResult,
+};
+use land_core::store::EnqueueParams;
+use serde_json::{Value, json};
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum Scenario {
+    Lifecycle,
+    Coalesce,
+    Deploy,
+    Pipeline,
+    PrePushGate,
+}
+
+#[derive(Debug, Parser)]
+struct Args {
+    #[arg(long, value_enum)]
+    scenario: Scenario,
+    #[arg(long)]
+    seed: u64,
+}
+
+struct Rng(u64);
+impl Rng {
+    fn new(seed: u64) -> Self {
+        Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1))
+    }
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+    fn range(&mut self, bound: u64) -> u64 {
+        if bound == 0 {
+            0
+        } else {
+            self.next_u64() % bound
+        }
+    }
+}
+
+fn emit(v: &Value) {
+    if let Ok(s) = serde_json::to_string(v) {
+        let mut out = io::stdout().lock();
+        let _ = writeln!(out, "{s}");
+    }
+}
+
+fn fail_invariant(name: &str, detail: &str) -> u8 {
+    emit(&json!({"event": "invariant", "name": name, "detail": detail}));
+    1
+}
+
+#[derive(Debug)]
+struct SimClock(Mutex<f64>);
+impl SimClock {
+    fn new(t: f64) -> Self {
+        Self(Mutex::new(t))
+    }
+    fn set(&self, t: f64) {
+        if let Ok(mut g) = self.0.lock() {
+            *g = t;
+        }
+    }
+    fn advance(&self, dt: f64) {
+        if let Ok(mut g) = self.0.lock() {
+            *g += dt;
+        }
+    }
+}
+impl ClockPort for SimClock {
+    fn now(&self) -> f64 {
+        self.0.lock().map_or(0.0, |g| *g)
+    }
+}
+
+#[derive(Debug, Default)]
+struct SimGitState {
+    branch_sha: String,
+    active_refs: BTreeSet<String>,
+    notes: BTreeMap<String, Value>,
+    conflict_shas: BTreeSet<String>,
+    next_commit: u64,
+}
+
+#[derive(Debug)]
+struct SimGit(Mutex<SimGitState>);
+impl SimGit {
+    fn new(conflict_shas: BTreeSet<String>) -> Self {
+        Self(Mutex::new(SimGitState {
+            branch_sha: "base0000".to_owned(),
+            active_refs: BTreeSet::new(),
+            notes: BTreeMap::new(),
+            conflict_shas,
+            next_commit: 1,
+        }))
+    }
+    fn active_ref_count(&self) -> usize {
+        self.0.lock().map_or(0, |g| g.active_refs.len())
+    }
+    fn add_ref(&self, r: &str) {
+        if let Ok(mut g) = self.0.lock() {
+            g.active_refs.insert(r.to_owned());
+        }
+    }
+}
+
+impl GitPort for &SimGit {
+    fn ensure_mirror(&self, _m: &Path, _u: &str) -> Result<()> {
+        Ok(())
+    }
+    fn fetch_target(&self, _m: &Path, _b: &str) -> Result<String> {
+        Ok(self
+            .0
+            .lock()
+            .map_or_else(|_| String::new(), |g| g.branch_sha.clone()))
+    }
+    fn tree_of(&self, _m: &Path, rev: &str) -> Result<String> {
+        Ok(format!("tree-{rev}"))
+    }
+    fn assemble_batch(
+        &self,
+        _m: &Path,
+        base_sha: &str,
+        subs: &[Submission],
+        _rp: &[String],
+        _rc: &str,
+    ) -> Result<BatchAssembly> {
+        let mut applied_ids = Vec::new();
+        let mut landed_shas = BTreeMap::new();
+        let mut conflicts = Vec::new();
+        let mut tip = base_sha.to_owned();
+        if let Ok(mut g) = self.0.lock() {
+            for s in subs {
+                if g.conflict_shas.contains(&s.commit_sha) {
+                    conflicts.push((s.id, "simulated conflict".to_owned()));
+                    continue;
+                }
+                g.next_commit += 1;
+                tip = format!("{tip}+{}-c{}", s.commit_sha, g.next_commit);
+                applied_ids.push(s.id);
+                landed_shas.insert(s.id, tip.clone());
+            }
+        }
+        Ok(BatchAssembly {
+            base_sha: base_sha.to_owned(),
+            tip_sha: tip,
+            applied_ids,
+            landed_shas,
+            conflicts,
+        })
+    }
+    fn apply_autofix(
+        &self,
+        _m: &Path,
+        _b: &str,
+        tip: &str,
+        _c: &str,
+    ) -> Result<(String, bool, String)> {
+        Ok((tip.to_owned(), false, String::new()))
+    }
+    fn attach_receipt_note(&self, _m: &Path, _nr: &str, sha: &str, rec: &Value) -> Result<()> {
+        if let Ok(mut g) = self.0.lock() {
+            g.notes.insert(sha.to_owned(), rec.clone());
+        }
+        Ok(())
+    }
+    fn read_receipt_note(&self, _m: &Path, _nr: &str, sha: &str) -> Result<Option<Value>> {
+        Ok(self.0.lock().ok().and_then(|g| g.notes.get(sha).cloned()))
+    }
+    fn push_landed(&self, _m: &Path, _b: &str, expected: &str, tip: &str) -> Result<PushOutcome> {
+        if let Ok(mut g) = self.0.lock() {
+            if g.branch_sha != expected {
+                return Ok(PushOutcome::StaleBase("stale".to_owned()));
+            }
+            tip.clone_into(&mut g.branch_sha);
+        }
+        Ok(PushOutcome::Pushed)
+    }
+    fn sync_parent_checkout(&self, _c: &Path, _m: &Path, _b: &str) -> Result<()> {
+        Ok(())
+    }
+    fn prune_submission_ref(&self, _m: &Path, source_ref: &str) -> Result<()> {
+        if let Ok(mut g) = self.0.lock() {
+            g.active_refs.remove(source_ref);
+        }
+        Ok(())
+    }
+    fn push_submission_from_repo(
+        &self,
+        _r: &Path,
+        _m: &Path,
+        rev: &str,
+    ) -> Result<(String, String, String)> {
+        let rf = format!("refs/land/sub/{rev}");
+        self.add_ref(&rf);
+        Ok((rev.to_owned(), format!("title {rev}"), rf))
+    }
+    fn unlanded_parents(&self, _r: &Path, _b: &str, _c: &str) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+    fn fetch_ref_from_repo(&self, _m: &Path, _r: &Path, rev: &str) -> Result<String> {
+        Ok(rev.to_owned())
+    }
+}
+
+#[derive(Debug)]
+struct SimVerifier {
+    bad_markers: BTreeSet<String>,
+    runs: Mutex<u64>,
+}
+impl VerifierPort for &SimVerifier {
+    fn verify(&self, req: &VerifyRequest) -> Result<VerifyResult> {
+        if let Ok(mut r) = self.runs.lock() {
+            *r += 1;
+        }
+        let bad = self.bad_markers.iter().any(|m| req.tip_sha.contains(m));
+        Ok(VerifyResult {
+            exit_code: i32::from(bad),
+            output: if bad {
+                "FAIL simulated bad commit".to_owned()
+            } else {
+                "PASS".to_owned()
+            },
+            elapsed_seconds: 0.1,
+        })
+    }
+}
+
+#[derive(Debug, Default)]
+struct SimPreSubmit;
+impl PreSubmitPort for SimPreSubmit {
+    fn run_pre_submit(
+        &self,
+        _r: &Path,
+        _c: &str,
+        _s: &str,
+        _b: &str,
+        _m: &Path,
+    ) -> Result<PreSubmitResult> {
+        Ok(PreSubmitResult {
+            exit_code: 0,
+            output: String::new(),
+        })
+    }
+}
+
+#[derive(Debug, Default)]
+struct SimSigner;
+impl ReceiptSignerPort for SimSigner {
+    fn ensure_signing_key(&self, k: &Path) -> Result<(PathBuf, PathBuf)> {
+        Ok((
+            k.to_path_buf(),
+            PathBuf::from(format!("{}.pub", k.display())),
+        ))
+    }
+    fn sign_receipt(&self, payload: &Value, _k: &Path) -> Result<Value> {
+        let mut p = payload.clone();
+        if let Some(m) = p.as_object_mut() {
+            m.insert("signature".to_owned(), json!("SIM-ED25519-OK"));
+        }
+        Ok(p)
+    }
+    fn verify_receipt(&self, r: &Value, _p: &Path, _t: Option<&str>) -> Result<(bool, String)> {
+        Ok((r.get("signature").is_some(), "ok".to_owned()))
+    }
+}
+
+#[derive(Debug, Default)]
+struct SimNotifier {
+    wakes: Mutex<BTreeMap<i64, u32>>,
+}
+impl NotifierPort for &SimNotifier {
+    fn set_waiting(&self, _s: &str, _id: i64) -> bool {
+        true
+    }
+    fn clear_waiting(&self, _s: &str) -> bool {
+        true
+    }
+    fn notify_terminal(&self, sub: &Submission) -> NotificationResult {
+        if let Ok(mut w) = self.wakes.lock() {
+            *w.entry(sub.id).or_insert(0) += 1;
+        }
+        NotificationResult {
+            outcome: DeliveryOutcome::Delivered,
+            detail: "sim".to_owned(),
+        }
+    }
+}
+
+impl ClockPort for &SimClock {
+    fn now(&self) -> f64 {
+        ClockPort::now(*self)
+    }
+}
+
+fn make_cfg(dir: &Path, coalesce: f64) -> LandConfig {
+    LandConfig {
+        mirror_path: dir.join("mirror.git"),
+        remote_url: "sim://origin".to_owned(),
+        branch: "main".to_owned(),
+        db_path: dir.join("queue.db"),
+        signing_key_path: dir.join("signing_key"),
+        max_batch: 6,
+        verify_cmd: "sim".to_owned(),
+        pre_submit_cmd: String::new(),
+        autofix_cmd: String::new(),
+        batch_coalesce_seconds: coalesce,
+        burst_coalesce_seconds: 0.0,
+        max_interrupts: 3,
+        regen_prefixes: Vec::new(),
+        regen_cmd: String::new(),
+        no_ephemeral_worktree: true,
+        parallel_bisect: false,
+        speculative_pipeline: false,
+        verify_adapter: VerifyAdapterKind::Local,
+        pre_push_gate: PrePushGateMode::Disabled,
+        deploy: None,
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn run_lifecycle(seed: u64) -> u8 {
+    let mut rng = Rng::new(seed);
+    let Ok(tmp) = tempfile::tempdir() else {
+        return 2;
+    };
+    let clock = SimClock::new(1000.0);
+    let git = SimGit::new(BTreeSet::from(["conflict1".to_owned()]));
+    let verifier = SimVerifier {
+        bad_markers: BTreeSet::from(["bad1".to_owned()]),
+        runs: Mutex::new(0),
+    };
+    let notifier = SimNotifier::default();
+    let cfg = make_cfg(tmp.path(), 0.0);
+
+    let Ok(engine) = LandEngine::new(
+        cfg,
+        &git,
+        &verifier,
+        SimPreSubmit,
+        SimSigner,
+        &notifier,
+        &clock,
+    ) else {
+        return 2;
+    };
+
+    // Enqueue a mix of good, bad, conflicting, cancelled, and crash-looping submissions.
+    let count = 4 + rng.range(4);
+    let mut all_ids = Vec::new();
+    for i in 0..count {
+        let sha = match i {
+            1 => "bad1".to_owned(),
+            2 => "conflict1".to_owned(),
+            _ => format!("good-{seed}-{i}"),
+        };
+        let rf = format!("refs/land/sub/{sha}");
+        git.add_ref(&rf);
+        let Ok(id) = engine.db.enqueue(&EnqueueParams {
+            commit_sha: &sha,
+            source_ref: &rf,
+            agent: "sim",
+            title: &sha,
+            proof_ref: "",
+            lane: "default",
+            priority: 0,
+            notify_session: "sess-1",
+            now: clock.now(),
+        }) else {
+            return 2;
+        };
+        all_ids.push(id);
+        clock.advance(0.1);
+    }
+
+    // Cancel the last submission before processing.
+    if let Some(&cancel_id) = all_ids.last() {
+        let _ = engine.cancel(cancel_id, "sim cancel");
+    }
+
+    // Simulate 3 daemon crashes on the first submission to prove circuit breaker trips at max_interrupts=3.
+    let crash_id = all_ids[0];
+    for crash_round in 0..3 {
+        let _ = engine
+            .db
+            .create_batch("base0000", "tip-crash", &[crash_id], clock.now());
+        clock.advance(1.0);
+        let Ok(tripped) = engine.recover_in_flight() else {
+            return 2;
+        };
+        emit(&json!({"event": "recover", "round": crash_round + 1, "tripped": tripped.len()}));
+    }
+    let Ok(Some(after_crash)) = engine.db.get_submission(crash_id) else {
+        return 2;
+    };
+    if after_crash.status != SubmissionStatus::Rejected {
+        return fail_invariant(
+            "circuit_breaker_trips_at_max_interrupts",
+            &format!(
+                "expected rejected after 3 interrupts, got {}",
+                after_crash.status
+            ),
+        );
+    }
+
+    // Drain remaining queue.
+    if engine.drain(50).is_err() {
+        return 2;
+    }
+
+    // Invariant: every submission reached terminal state & was notified exactly once.
+    let wakes = notifier.wakes.lock().map(|g| g.clone()).unwrap_or_default();
+    for &id in &all_ids {
+        let Ok(Some(sub)) = engine.db.get_submission(id) else {
+            return 2;
+        };
+        if !sub.status.is_terminal() {
+            return fail_invariant("all_terminal", &format!("sub {id} stuck in {}", sub.status));
+        }
+        let w = wakes.get(&id).copied().unwrap_or(0);
+        if w != 1 {
+            return fail_invariant(
+                "exact_once_wake",
+                &format!("sub {id} received {w} wakes (expected 1)"),
+            );
+        }
+    }
+
+    // Invariant: all submission refs were pruned after reaching terminal state.
+    if git.active_ref_count() != 0 {
+        return fail_invariant(
+            "no_stale_submission_refs",
+            &format!("{} stale refs left after drain", git.active_ref_count()),
+        );
+    }
+
+    emit(&json!({"event": "pass", "scenario": "lifecycle", "seed": seed, "subs": all_ids.len()}));
+    0
+}
+
+fn run_coalesce(seed: u64) -> u8 {
+    let mut rng = Rng::new(seed);
+    let Ok(tmp) = tempfile::tempdir() else {
+        return 2;
+    };
+    let clock = SimClock::new(2000.0);
+    let git = SimGit::new(BTreeSet::new());
+    let verifier = SimVerifier {
+        bad_markers: BTreeSet::new(),
+        runs: Mutex::new(0),
+    };
+    let notifier = SimNotifier::default();
+    let cfg = make_cfg(tmp.path(), 3.0);
+
+    let Ok(engine) = LandEngine::new(
+        cfg,
+        &git,
+        &verifier,
+        SimPreSubmit,
+        SimSigner,
+        &notifier,
+        &clock,
+    ) else {
+        return 2;
+    };
+
+    // Wave of 4 staggered commits arriving 0.5s apart -> must coalesce into 1 verify run!
+    for i in 0..4 {
+        let sha = format!("wave-{seed}-{i}");
+        let rf = format!("refs/land/sub/{sha}");
+        git.add_ref(&rf);
+        let _ = engine.db.enqueue(&EnqueueParams {
+            commit_sha: &sha,
+            source_ref: &rf,
+            agent: "sim",
+            title: &sha,
+            proof_ref: "",
+            lane: "default",
+            priority: 0,
+            notify_session: "",
+            now: clock.now(),
+        });
+        let Ok(w) = engine.coalesce_wait(None) else {
+            return 2;
+        };
+        if i < 3 && w <= 0.0 {
+            return fail_invariant(
+                "burst_waits_for_coalesce_window",
+                &format!("expected positive coalesce wait on arrival {i}, got {w}"),
+            );
+        }
+        clock.advance(0.5);
+    }
+
+    // Starvation cap check: advancing past 2 * window (6.0s from oldest) must seal immediately even if new commits trickle in.
+    let jitter = f64::from(u32::try_from(rng.range(10)).unwrap_or(0)) * 0.01;
+    clock.set(2006.2 + jitter);
+    let Ok(w_cap) = engine.coalesce_wait(None) else {
+        return 2;
+    };
+    if w_cap > 0.0 {
+        return fail_invariant(
+            "coalesce_starvation_cap",
+            &format!("expected 0.0 after 2x window, got {w_cap}"),
+        );
+    }
+
+    if engine.drain(20).is_err() {
+        return 2;
+    }
+    let runs = verifier.runs.lock().map_or(99, |g| *g);
+    if runs != 1 {
+        return fail_invariant(
+            "burst_batched_into_single_verify",
+            &format!("expected 1 verify run for 4-commit burst, got {runs}"),
+        );
+    }
+
+    // High-priority hotfix must bypass coalesce wait immediately.
+    let _ = engine.db.enqueue(&EnqueueParams {
+        commit_sha: "hotfix-sha",
+        source_ref: "refs/land/sub/hotfix-sha",
+        agent: "sim",
+        title: "hotfix",
+        proof_ref: "",
+        lane: "default",
+        priority: PriorityTier::Hotfix.priority_value(),
+        notify_session: "",
+        now: clock.now(),
+    });
+    let Ok(w_prio) = engine.coalesce_wait(None) else {
+        return 2;
+    };
+    if w_prio > 0.0 {
+        return fail_invariant(
+            "priority_bypasses_coalesce",
+            &format!("expected 0.0 wait for hotfix, got {w_prio}"),
+        );
+    }
+
+    emit(&json!({"event": "pass", "scenario": "coalesce", "seed": seed, "verify_runs": runs}));
+    0
+}
+
+#[derive(Debug)]
+struct SimBuilder;
+impl BuilderPort for SimBuilder {
+    fn build(&self, _m: &Path, sha: &str) -> Result<BuildResult> {
+        Ok(BuildResult {
+            ok: true,
+            manifest: Some(json!({"sha": sha, "digest": format!("sha256:{sha}")})),
+            output: "built".to_owned(),
+        })
+    }
+}
+
+#[derive(Debug)]
+struct SimReleaser;
+impl ReleaserPort for SimReleaser {
+    fn release(&self, sha: &str, manifest: &Value) -> Result<ReleaseResult> {
+        Ok(ReleaseResult {
+            ok: true,
+            proof: json!({"passing": true, "commit_sha": sha, "manifest": manifest}),
+            output: "released".to_owned(),
+        })
+    }
+}
+
+fn run_deploy(seed: u64) -> u8 {
+    let Ok(tmp) = tempfile::tempdir() else {
+        return 2;
+    };
+    let clock = SimClock::new(3000.0);
+    let git = SimGit::new(BTreeSet::new());
+    let cfg = make_cfg(tmp.path(), 0.0);
+    let Ok(eng) = DeployEngine::new(cfg, &git, SimBuilder, Some(SimReleaser), SimSigner, &clock)
+    else {
+        return 2;
+    };
+
+    // Simulate a crashed zombie `running` deploy row before restart.
+    let Ok(zombie_id) = eng.db.create_deploy("crashed-sha", "staging", clock.now()) else {
+        return 2;
+    };
+    clock.advance(5.0);
+    let Ok(recovered) = eng.recover_in_flight() else {
+        return 2;
+    };
+    if recovered != 1 || eng.db.count_running_deploys().unwrap_or(99) != 0 {
+        return fail_invariant(
+            "deploy_crash_recovery",
+            &format!("zombie deploy {zombie_id} not marked interrupted (recovered={recovered})"),
+        );
+    }
+
+    // Deploy SHA-1 then SHA-2, then verify zero-build rollback restores SHA-1's manifest.
+    let sha1 = format!("v1-{seed}");
+    let sha2 = format!("v2-{seed}");
+    let Ok(Some(DeployEvent::Succeeded { .. })) = eng.step("staging", Some(&sha1), 3, 0, |_| {})
+    else {
+        return fail_invariant("deploy_v1_succeeded", "v1 failed");
+    };
+    clock.advance(1.0);
+    let Ok(Some(DeployEvent::Succeeded { .. })) = eng.step("staging", Some(&sha2), 3, 0, |_| {})
+    else {
+        return fail_invariant("deploy_v2_succeeded", "v2 failed");
+    };
+    clock.advance(1.0);
+    match eng.rollback("staging", None) {
+        Ok(DeployEvent::RolledBack {
+            commit_sha,
+            manifest,
+            ..
+        }) => {
+            if commit_sha != sha1
+                || manifest.get("sha").and_then(Value::as_str) != Some(sha1.as_str())
+            {
+                return fail_invariant(
+                    "rollback_restores_previous_manifest",
+                    &format!("expected rollback to {sha1}, got {commit_sha}"),
+                );
+            }
+        }
+        other => {
+            return fail_invariant(
+                "rollback_restores_previous_manifest",
+                &format!("unexpected rollback outcome: {other:?}"),
+            );
+        }
+    }
+
+    let Ok(Some(latest)) = eng.db.latest_deploy("staging") else {
+        return 2;
+    };
+    if latest.status != DeployStatus::Succeeded || latest.commit_sha != sha1 {
+        return fail_invariant("latest_deploy_matches_rollback", "latest deploy mismatch");
+    }
+
+    emit(&json!({"event": "pass", "scenario": "deploy", "seed": seed}));
+    0
+}
+
+#[derive(Debug)]
+struct SimPrePushGate {
+    blocked_markers: BTreeSet<String>,
+}
+impl PrePushGatePort for SimPrePushGate {
+    fn check_pre_push(&self, req: &PrePushGateRequest) -> Result<PrePushGateResult> {
+        let blocked = self.blocked_markers.iter().any(|m| req.tip_sha.contains(m));
+        if blocked {
+            Ok(PrePushGateResult {
+                ok: false,
+                exit_code: 1,
+                output: "repo-guard pre-push failed: simulated leaked secret".to_owned(),
+            })
+        } else {
+            Ok(PrePushGateResult {
+                ok: true,
+                exit_code: 0,
+                output: String::new(),
+            })
+        }
+    }
+
+    fn enable_repo(&self, _r: &Path, _u: &str, _p: bool) -> Result<bool> {
+        Ok(false)
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn run_pipeline(seed: u64) -> u8 {
+    let mut rng = Rng::new(seed);
+    let Ok(tmp) = tempfile::tempdir() else {
+        return 2;
+    };
+    let clock = SimClock::new(4000.0);
+    let git = SimGit::new(BTreeSet::new());
+    let verifier = SimVerifier {
+        bad_markers: BTreeSet::from(["bad-a".to_owned()]),
+        runs: Mutex::new(0),
+    };
+    let notifier = SimNotifier::default();
+    let mut cfg = make_cfg(tmp.path(), 0.0);
+    cfg.max_batch = 2;
+    cfg.speculative_pipeline = true;
+    cfg.parallel_bisect = true;
+
+    let Ok(engine) = LandEngine::new(
+        cfg,
+        &git,
+        &verifier,
+        SimPreSubmit,
+        SimSigner,
+        &notifier,
+        &clock,
+    ) else {
+        return 2;
+    };
+
+    // Enqueue 4 commits: Batch A contains 1 good + 1 bad, Batch B contains 2 good commits.
+    let bad_pos = usize::try_from(rng.range(2)).unwrap_or(0);
+    let mut all_ids = Vec::new();
+    let mut bad_id = 0i64;
+    for i in 0..4usize {
+        let sha = if i == bad_pos {
+            "bad-a".to_owned()
+        } else {
+            format!("pipe-{seed}-{i}")
+        };
+        let rf = format!("refs/land/sub/{sha}");
+        git.add_ref(&rf);
+        let Ok(id) = engine.db.enqueue(&EnqueueParams {
+            commit_sha: &sha,
+            source_ref: &rf,
+            agent: "sim",
+            title: &sha,
+            proof_ref: "",
+            lane: "default",
+            priority: 0,
+            notify_session: "sess-pipe",
+            now: clock.now(),
+        }) else {
+            return 2;
+        };
+        if i == bad_pos {
+            bad_id = id;
+        }
+        all_ids.push(id);
+        clock.advance(0.1);
+    }
+
+    // First step must run speculative pipeline and invalidate Batch B because Batch A failed.
+    let Ok(Some(StepEvent::PipelinedAFailed { requeued_ids, .. })) = engine.step(None) else {
+        return fail_invariant(
+            "pipeline_a_fail_invalidates_b",
+            "expected PipelinedAFailed on first speculative step",
+        );
+    };
+    if requeued_ids.len() < 4 {
+        return fail_invariant(
+            "pipeline_requeues_b_on_a_fail",
+            &format!(
+                "expected all 4 submissions requeued, got {}",
+                requeued_ids.len()
+            ),
+        );
+    }
+
+    // Immediately after PipelinedAFailed, every requeued submission (including Batch B) must be back in `queued` (never orphaned in `verifying`).
+    for &id in &all_ids {
+        let Ok(Some(sub)) = engine.db.get_submission(id) else {
+            return 2;
+        };
+        if sub.status != SubmissionStatus::Queued {
+            return fail_invariant(
+                "pipeline_b_status_queued_after_invalidation",
+                &format!(
+                    "sub {id} left in {} after PipelinedAFailed (expected queued)",
+                    sub.status
+                ),
+            );
+        }
+    }
+
+    // Drain remaining queue: bad-a must be rejected, all 3 good commits (including Batch B) must land.
+    if engine.drain(50).is_err() {
+        return 2;
+    }
+
+    for &id in &all_ids {
+        let Ok(Some(sub)) = engine.db.get_submission(id) else {
+            return 2;
+        };
+        let expected = if id == bad_id {
+            SubmissionStatus::Rejected
+        } else {
+            SubmissionStatus::Landed
+        };
+        if sub.status != expected {
+            return fail_invariant(
+                "pipeline_final_states",
+                &format!("sub {id} expected {expected}, got {}", sub.status),
+            );
+        }
+    }
+
+    if git.active_ref_count() != 0 {
+        return fail_invariant(
+            "pipeline_no_stale_refs",
+            &format!("{} stale refs left after drain", git.active_ref_count()),
+        );
+    }
+
+    emit(&json!({"event": "pass", "scenario": "pipeline", "seed": seed}));
+    0
+}
+
+fn run_pre_push_gate(seed: u64) -> u8 {
+    let mut rng = Rng::new(seed);
+    let Ok(tmp) = tempfile::tempdir() else {
+        return 2;
+    };
+    let clock = SimClock::new(5000.0);
+    let git = SimGit::new(BTreeSet::new());
+    let verifier = SimVerifier {
+        bad_markers: BTreeSet::new(),
+        runs: Mutex::new(0),
+    };
+    let notifier = SimNotifier::default();
+    let mut cfg = make_cfg(tmp.path(), 0.0);
+    cfg.pre_push_gate = PrePushGateMode::StrictPublic;
+
+    let gate = Arc::new(SimPrePushGate {
+        blocked_markers: BTreeSet::from(["secret1".to_owned()]),
+    });
+
+    let Ok(engine) = LandEngine::new(
+        cfg,
+        &git,
+        &verifier,
+        SimPreSubmit,
+        SimSigner,
+        &notifier,
+        &clock,
+    )
+    .map(|e| e.with_pre_push_gate(gate)) else {
+        return 2;
+    };
+
+    let total = 3 + usize::try_from(rng.range(3)).unwrap_or(0);
+    let secret_idx = usize::try_from(rng.range(total as u64)).unwrap_or(0);
+    let mut all_ids = Vec::new();
+    let mut secret_id = 0i64;
+    for i in 0..total {
+        let sha = if i == secret_idx {
+            "secret1".to_owned()
+        } else {
+            format!("clean-{seed}-{i}")
+        };
+        let rf = format!("refs/land/sub/{sha}");
+        git.add_ref(&rf);
+        let Ok(id) = engine.db.enqueue(&EnqueueParams {
+            commit_sha: &sha,
+            source_ref: &rf,
+            agent: "sim",
+            title: &sha,
+            proof_ref: "",
+            lane: "default",
+            priority: 0,
+            notify_session: "sess-gate",
+            now: clock.now(),
+        }) else {
+            return 2;
+        };
+        if i == secret_idx {
+            secret_id = id;
+        }
+        all_ids.push(id);
+        clock.advance(0.1);
+    }
+
+    if engine.drain(50).is_err() {
+        return 2;
+    }
+
+    for &id in &all_ids {
+        let Ok(Some(sub)) = engine.db.get_submission(id) else {
+            return 2;
+        };
+        let expected = if id == secret_id {
+            SubmissionStatus::Rejected
+        } else {
+            SubmissionStatus::Landed
+        };
+        if sub.status != expected {
+            return fail_invariant(
+                "prepush_gate_blocks_secret",
+                &format!("sub {id} expected {expected}, got {}", sub.status),
+            );
+        }
+    }
+
+    if git.active_ref_count() != 0 {
+        return fail_invariant(
+            "prepush_gate_no_stale_refs",
+            &format!("{} stale refs left after drain", git.active_ref_count()),
+        );
+    }
+
+    emit(&json!({"event": "pass", "scenario": "pre-push-gate", "seed": seed}));
+    0
+}
+
+fn main() -> ExitCode {
+    let args = Args::parse();
+    let code = match args.scenario {
+        Scenario::Lifecycle => run_lifecycle(args.seed),
+        Scenario::Coalesce => run_coalesce(args.seed),
+        Scenario::Deploy => run_deploy(args.seed),
+        Scenario::Pipeline => run_pipeline(args.seed),
+        Scenario::PrePushGate => run_pre_push_gate(args.seed),
+    };
+    ExitCode::from(code)
+}

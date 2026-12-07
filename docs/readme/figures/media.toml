@@ -1,0 +1,10 @@
+out_dir = ".."
+
+[[shots]]
+name = "flow"
+url = "flow.html"
+width = 1200
+height = 350
+themes = ["light", "dark"]
+formats = ["webp"]
+wait_ms = 300

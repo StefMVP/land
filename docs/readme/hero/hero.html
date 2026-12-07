@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>land hero: pull requests vs land</title>
+<link rel="stylesheet" href="hero.css">
+<style>
+  :root { --accent: #0f8a5f; --pr: #9aa1ad; }
+  @media (prefers-color-scheme: dark) { :root { --accent: #3fbf8a; --pr: #5d6470; } }
+  body { background: radial-gradient(700px 480px at 82% 60%, color-mix(in oklab, var(--accent) 10%, transparent), transparent 70%), var(--bg); }
+  .board { position: absolute; left: 548px; top: 100px; width: 680px; }
+  .lane { position: relative; padding: 18px 22px 16px; border-radius: 16px; }
+  .lane + .lane { margin-top: 18px; }
+  .lane.pr { background: color-mix(in oklab, var(--ink) 4%, transparent); }
+  .lane.land { background: var(--card); box-shadow: 0 0 0 1.5px var(--accent), 0 30px 60px -20px color-mix(in oklab, var(--accent) 45%, transparent); }
+  .head { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 12px; }
+  .head b { font-size: 16px; font-weight: 700; letter-spacing: -.01em; }
+  .head span { font-size: 14px; color: var(--ink-3); }
+  .land .head b, .land .head .runs { color: var(--accent); }
+  .head .runs { font-weight: 700; font-size: 15px; }
+  .rows { position: relative; height: 104px; }
+  .row { position: absolute; left: 0; right: 0; height: 12px; }
+  .seg { position: absolute; top: 0; height: 12px; border-radius: 6px; }
+  .ci { background: var(--pr); }
+  .wait { height: 2px; top: 5px; border-radius: 1px; background: repeating-linear-gradient(90deg, var(--pr) 0 4px, transparent 4px 8px); }
+  .rebase { background: color-mix(in oklab, var(--warn) 70%, transparent); }
+  .cm { width: 12px; height: 12px; border-radius: 50%; background: var(--ink); top: 0; }
+  .batch { position: absolute; border-radius: 8px; background: var(--accent); }
+  .tick { position: absolute; top: 0; bottom: 0; width: 2px; background: var(--accent); }
+  .main { position: absolute; left: 0; right: 0; height: 3px; border-radius: 2px; background: color-mix(in oklab, var(--accent) 30%, transparent); }
+  .join { position: absolute; height: 2px; background: color-mix(in oklab, var(--accent) 55%, transparent); }
+  .fin { position: absolute; top: -8px; bottom: -8px; width: 2px; background: var(--accent); }
+  .lbl { position: absolute; font-size: 12px; color: var(--ink-3); white-space: nowrap; }
+  .axis { display: flex; justify-content: space-between; margin: 10px 22px 0; font-size: 12px; color: var(--ink-3); }
+  .key { display: flex; gap: 16px; margin: 12px 22px 0; font-size: 12px; color: var(--ink-3); }
+  .key i { display: inline-block; width: 18px; height: 8px; border-radius: 4px; margin-right: 6px; vertical-align: 1px; }
+</style>
+</head>
+<body>
+  <section class="copy">
+    <div class="word">land<span>.</span></div>
+    <h1>Ship to trunk without pull requests.</h1>
+    <p class="sub">A merge queue that batches commits and tests each batch once.</p>
+  </section>
+
+  <div class="board">
+    <div class="lane pr">
+      <div class="head"><b>Pull requests</b><span><span class="runs" style="color:var(--ink-2)">12</span> test runs, 3 rebases</span></div>
+      <div class="rows">
+        <div class="row" style="top:0"><i class="seg ci" style="left:0;width:56px"></i><i class="seg wait" style="left:60px;width:70px"></i><i class="seg ci" style="left:134px;width:56px"></i></div>
+        <div class="row" style="top:18px"><i class="seg ci" style="left:30px;width:56px"></i><i class="seg wait" style="left:90px;width:96px"></i><i class="seg rebase" style="left:190px;width:26px"></i><i class="seg ci" style="left:220px;width:56px"></i></div>
+        <div class="row" style="top:36px"><i class="seg ci" style="left:70px;width:56px"></i><i class="seg wait" style="left:130px;width:120px"></i><i class="seg ci" style="left:254px;width:56px"></i></div>
+        <div class="row" style="top:54px"><i class="seg ci" style="left:120px;width:56px"></i><i class="seg wait" style="left:180px;width:110px"></i><i class="seg rebase" style="left:294px;width:26px"></i><i class="seg ci" style="left:324px;width:56px"></i></div>
+        <div class="row" style="top:72px"><i class="seg ci" style="left:160px;width:56px"></i><i class="seg wait" style="left:220px;width:150px"></i><i class="seg ci" style="left:374px;width:56px"></i></div>
+        <div class="row" style="top:90px"><i class="seg ci" style="left:200px;width:56px"></i><i class="seg wait" style="left:260px;width:170px"></i><i class="seg rebase" style="left:434px;width:26px"></i><i class="seg ci" style="left:464px;width:56px"></i><span class="lbl" style="left:528px;top:-2px;font-weight:600">all 6 on main</span></div>
+      </div>
+    </div>
+
+    <div class="lane land">
+      <div class="head"><b>land</b><span><span class="runs">2</span> test runs, 0 rebases</span></div>
+      <div class="rows">
+        <div class="row" style="top:0"><i class="seg cm" style="left:0"></i></div>
+        <div class="row" style="top:18px"><i class="seg cm" style="left:30px"></i></div>
+        <div class="row" style="top:36px"><i class="seg cm" style="left:70px"></i></div>
+        <i class="batch" style="left:96px;top:-4px;width:30px;height:56px"></i><i class="join" style="left:12px;top:5px;width:84px"></i><i class="join" style="left:42px;top:23px;width:54px"></i><i class="join" style="left:82px;top:41px;width:14px"></i>
+        <span class="lbl" style="left:134px;top:18px;color:var(--accent);font-weight:600">1 test run, 3 land</span>
+        <div class="row" style="top:54px"><i class="seg cm" style="left:120px"></i></div>
+        <div class="row" style="top:72px"><i class="seg cm" style="left:160px"></i></div>
+        <div class="row" style="top:90px"><i class="seg cm" style="left:200px"></i></div>
+        <i class="batch" style="left:226px;top:50px;width:30px;height:56px"></i><i class="join" style="left:132px;top:59px;width:94px"></i><i class="join" style="left:172px;top:77px;width:54px"></i><i class="join" style="left:212px;top:95px;width:14px"></i><span class="lbl" style="left:264px;top:84px;color:var(--accent);font-weight:700">all 6 on main</span>
+        <span class="lbl" style="left:264px;top:64px;color:var(--accent);font-weight:600">1 test run, 3 land</span>
+      </div>
+    </div>
+    <div class="key"><span><i style="background:var(--ink)"></i>commit submitted</span><span><i style="background:var(--pr)"></i>CI run</span><span><i style="background:color-mix(in oklab,var(--warn) 70%,transparent)"></i>rebase</span><span><i style="background:var(--accent)"></i>land verify</span></div>
+  </div>
+</body>
+</html>

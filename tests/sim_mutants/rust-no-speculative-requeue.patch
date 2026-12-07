@@ -1,0 +1,15 @@
+diff --git a/crates/land-core/src/engine.rs b/crates/land-core/src/engine.rs
+index 1111111..2222222 100644
+--- a/crates/land-core/src/engine.rs
++++ b/crates/land-core/src/engine.rs
+@@ -823,9 +823,7 @@ impl<G, V, P, S, N, C> LandEngine<G, V, P, S, N, C>
+             "speculative batch invalidated because preceding batch failed",
+             self.clock.now(),
+         )?;
+-        let prio_b = subs_b.iter().map(|s| s.priority).max().unwrap_or(0);
+-        self.db
+-            .requeue_for_bisect(&assembly_b.applied_ids, prio_b, self.clock.now())?;
++        let _ = subs_b;
+ 
+         let mut rejected_a = Vec::new();
+         let mut requeued_a = Vec::new();

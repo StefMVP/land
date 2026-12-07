@@ -1,0 +1,19 @@
+# Declarative check graph (`fleet gate validate`, `fleet gate run --tier pre-submit|land|ci`).
+presets = ["rust-workspace", "testing-playbook", "sim-check"]
+
+[defaults]
+quiet_pass = true
+
+[check.repo-guard]
+tier = "pre-submit"
+inputs = ["crates/**", "README.md", "Cargo.toml", "deny.toml"]
+cache = "tree-hash"
+cost_hint_s = 2
+run = "if command -v repo-guard >/dev/null 2>&1; then repo-guard check; fi"
+
+[check.tlc-proofs]
+tier = "land"
+inputs = ["proofs/**", "scripts/run-tlc-proofs.sh"]
+cache = "tree-hash"
+cost_hint_s = 10
+run = "bash scripts/run-tlc-proofs.sh"

@@ -1,0 +1,13 @@
+diff --git a/crates/land-core/src/store.rs b/crates/land-core/src/store.rs
+index 1111111..2222222 100644
+--- a/crates/land-core/src/store.rs
++++ b/crates/land-core/src/store.rs
+@@ -190,7 +190,7 @@ impl QueueDb {
+         let mut tripped = Vec::new();
+         for mut sub in rows {
+             let next_count = sub.interrupt_count.saturating_add(1);
+-            if max_interrupts > 0 && next_count >= max_interrupts {
++            if false && max_interrupts > 0 && next_count >= max_interrupts {
+                 let reason =
+                     format!("circuit_breaker: interrupted {next_count} times during verification");
+                 self.conn.execute(

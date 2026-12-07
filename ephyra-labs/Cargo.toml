@@ -1,0 +1,18 @@
+[workspace]
+
+[package]
+name = "ephyra-labs"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+ephyra = { git = "https://github.com/datadog-labs/ephyra", rev = "e80b0cafb23432b3f4952424c3627fe2b4538436", features = ["coverage"] }
+land-adapters = { path = "../crates/land-adapters" }
+land-core = { path = "../crates/land-core" }
+serde_json = "1.0"
+tempfile = "3.23"
+
+[profile.release]
+debug-assertions = true
+overflow-checks = true

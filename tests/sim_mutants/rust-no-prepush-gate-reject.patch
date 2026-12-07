@@ -1,0 +1,13 @@
+diff --git a/crates/land-core/src/engine.rs b/crates/land-core/src/engine.rs
+index 1111111..2222222 100644
+--- a/crates/land-core/src/engine.rs
++++ b/crates/land-core/src/engine.rs
+@@ -432,7 +432,7 @@ impl<G, V, P, S, N, C> LandEngine<G, V, P, S, N, C>
+             PrePushGateMode::Disabled => {}
+             PrePushGateMode::Private | PrePushGateMode::StrictPublic => {
+                 let gres = gate.check_pre_push(gate_req)?;
+-                if !gres.ok {
++                if false && !gres.ok {
+                     let code = if gres.exit_code == 0 {
+                         1
+                     } else {

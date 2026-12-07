@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>land flow</title>
+<link rel="stylesheet" href="../hero/hero.css">
+<style>
+  :root { --accent: #0f8a5f; }
+  @media (prefers-color-scheme: dark) { :root { --accent: #3fbf8a; } }
+  html, body { width: 1200px; height: 350px; }
+  body > * { margin-top: -20px; }
+  .step { position: absolute; }
+  .chip { padding: 12px 16px; }
+  .chip .t { font-size: 15px; font-weight: 650; }
+  .chip .m { margin-top: 5px; font-family: var(--mono); font-size: 12px; color: var(--ink-3); }
+  .q { opacity: 0.85; }
+  .verify { left: 486px; top: 97px; width: 290px; padding: 18px 20px; }
+  .verify .t { font-size: 19px; font-weight: 700; letter-spacing: -0.01em; }
+  .verify ul { list-style: none; margin-top: 12px; display: grid; gap: 8px; }
+  .verify li { font-size: 13.5px; color: var(--ink-2); display: flex; gap: 10px; align-items: baseline; }
+  .verify li .mono { font-size: 12.5px; color: var(--ink); }
+  .push { left: 850px; top: 114px; width: 310px; padding: 16px 18px; box-shadow: 0 0 0 2px var(--accent), 0 24px 48px -14px color-mix(in oklab, var(--accent) 45%, transparent); }
+  .push .t { font-size: 17px; font-weight: 700; color: var(--accent); }
+  .push .m { margin-top: 8px; font-family: var(--mono); font-size: 12px; color: var(--ink-2); line-height: 1.65; }
+  .fail { left: 486px; top: 282px; width: 330px; font-size: 13.5px; color: var(--ink-2); }
+  .fail b { color: var(--bad); font-weight: 650; }
+  .deploy { left: 850px; top: 282px; width: 345px; font-size: 13.5px; color: var(--ink-3); }
+  .deploy .mono { font-size: 12.5px; color: var(--ink-2); }
+  .zone { position: absolute; top: 60px; font-size: 12.5px; color: var(--ink-3); }
+  svg { position: absolute; left: 0; top: 0; width: 1200px; height: 380px; overflow: visible; }
+  .l { fill: none; stroke: var(--ink-3); stroke-width: 1.5; opacity: 0.8; }
+  .l.pick { stroke: var(--accent); stroke-width: 2.5; opacity: 1; }
+  .l.bad { stroke: var(--bad); stroke-dasharray: 3 5; opacity: 0.75; }
+  .l.opt { stroke-dasharray: 3 5; opacity: 0.6; }
+</style>
+</head>
+<body>
+  <div class="zone" style="left:40px">your checkout</div>
+  <div class="zone" style="left:486px">landd</div>
+
+  <svg viewBox="0 0 1200 380" aria-hidden="true">
+    <path class="l" d="M214 166 L 254 166"/>
+    <path class="l" d="M440 166 L 484 166"/>
+    <path class="l pick" d="M776 166 L 842 166"/>
+    <path d="M835 160 L844 166 L835 172" fill="none" stroke="var(--accent)" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <path class="l bad" d="M520 236 L 520 274"/>
+    <path class="l opt" d="M866 218 L 866 274"/>
+  </svg>
+
+  <div class="card step chip q" style="left:40px; top:134px; width:174px">
+    <div class="t">land submit</div>
+    <div class="m">pre_submit_cmd</div>
+  </div>
+
+  <div class="card step chip q" style="left:254px; top:134px; width:186px">
+    <div class="t">Queue</div>
+    <div class="m">coalesce window</div>
+  </div>
+
+  <div class="card step verify">
+    <div class="t">Verify the batch once</div>
+    <ul>
+      <li><span class="dim">1</span><span>merge in memory, <span class="mono">git merge-tree</span></span></li>
+      <li><span class="dim">2</span><span>check out a snapshot worktree</span></li>
+      <li><span class="dim">3</span><span>run <span class="mono">verify_cmd</span></span></li>
+    </ul>
+  </div>
+
+  <div class="card step push">
+    <div class="t">Sign and push</div>
+    <div class="m">ssh-keygen -Y sign, land-receipt-v1<br>git push --atomic --force-with-lease</div>
+  </div>
+
+  <div class="step fail"><b>Fails:</b> split the batch, reject the bad commit, requeue the rest. Trunk does not move.</div>
+
+  <div class="step deploy">Optional: <span class="mono">land deploy</span> builds the latest landed SHA</div>
+</body>
+</html>
