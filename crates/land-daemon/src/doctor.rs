@@ -5,9 +5,9 @@ use std::path::{Path, PathBuf};
 
 use land_adapters::lock::RepoLock;
 use land_adapters::which_bin;
-use land_core::domain::{Result, SubmissionStatus};
+use land_core::domain::{LandConfig, Result, SubmissionStatus};
 use land_core::ports::GitPort;
-use land_core::registry::{RepoRegistry, load_config};
+use land_core::registry::{RepoEntry, RepoRegistry, load_config};
 use land_core::store::QueueDb;
 use land_git::CliGitAdapter;
 use serde::Serialize;
@@ -100,122 +100,9 @@ pub fn collect_doctor(registry_path: &Path, socket_path: &Path) -> Result<Doctor
     let mut total_findings = 0usize;
 
     for entry in reg.repos {
-        let mut findings = Vec::new();
-        let locked = RepoLock::is_locked(&entry.state_dir);
-        if entry.enabled && !locked {
-            findings.push("no active daemon lock on .land/daemon.lock".to_owned());
-        }
-        let checks_path = entry.repo_path.join("checks.toml");
-        let checks_toml = checks_path.is_file();
-        if let (Ok(text), Ok(cfg)) = (
-            std::fs::read_to_string(&checks_path),
-            load_config(&entry.state_dir),
-        ) {
-            findings.extend(lint::checks_without_install(
-                &text,
-                &cfg.verify_cmd,
-                cfg.no_ephemeral_worktree,
-            ));
-        }
-
-        let (
-            queued,
-            verifying,
-            landed,
-            rejected,
-            pending_wakes,
-            running_deploys,
-            stale_sub_refs,
-            verify_adapter,
-        ) = match load_config(&entry.state_dir) {
-            Ok(cfg) => {
-                let stale_refs = CliGitAdapter::count_submission_refs(&cfg.mirror_path);
-                if stale_refs > 50 {
-                    findings.push(format!("{stale_refs} unpruned refs/land/* in mirror.git"));
-                }
-                let adapter_str = format!("{:?}", cfg.verify_adapter).to_ascii_lowercase();
-                match QueueDb::open(&cfg.db_path) {
-                    Ok(db) => {
-                        let metrics = db.metrics().ok();
-                        let queued_n = metrics
-                            .as_ref()
-                            .and_then(|x| x.submissions.get(SubmissionStatus::Queued.as_str()))
-                            .copied()
-                            .unwrap_or(0);
-                        let verifying_n = metrics
-                            .as_ref()
-                            .and_then(|x| x.submissions.get(SubmissionStatus::Verifying.as_str()))
-                            .copied()
-                            .unwrap_or(0);
-                        let landed_n = metrics.as_ref().map_or(0, |x| x.landed_commits);
-                        let rejected_n = metrics
-                            .as_ref()
-                            .and_then(|x| x.submissions.get(SubmissionStatus::Rejected.as_str()))
-                            .copied()
-                            .unwrap_or(0);
-                        let pending_w = metrics.as_ref().map_or(0, |x| x.pending_notifications);
-                        let running_d = db.count_running_deploys().unwrap_or(0);
-                        if running_d > 0 && !locked {
-                            findings.push(format!("{running_d} zombie running deploy rows"));
-                        }
-                        if verifying_n > 0 && !locked {
-                            findings.push(format!("{verifying_n} stuck verifying submissions"));
-                        }
-                        let now = unix_now();
-                        let queued_at: Vec<f64> = db
-                            .next_queued(10_000, None, &[])
-                            .unwrap_or_default()
-                            .iter()
-                            .map(|s| s.submitted_at)
-                            .collect();
-                        findings.extend(lint::stalled_queue(now, &queued_at, verifying_n));
-                        let wakes_at: Vec<f64> = db
-                            .pending_notifications()
-                            .unwrap_or_default()
-                            .iter()
-                            .map(|s| s.updated_at)
-                            .collect();
-                        findings.extend(lint::stalled_wakes(now, &wakes_at));
-                        (
-                            queued_n,
-                            verifying_n,
-                            landed_n,
-                            rejected_n,
-                            pending_w,
-                            running_d,
-                            stale_refs,
-                            adapter_str,
-                        )
-                    }
-                    Err(e) => {
-                        findings.push(format!("cannot open queue.db: {e}"));
-                        (0, 0, 0, 0, 0, 0, stale_refs, adapter_str)
-                    }
-                }
-            }
-            Err(e) => {
-                findings.push(format!("missing/invalid config.json: {e}"));
-                (0, 0, 0, 0, 0, 0, 0, "unknown".to_owned())
-            }
-        };
-
-        total_findings += findings.len();
-        repos.push(RepoHealth {
-            name: entry.name,
-            state_dir: entry.state_dir,
-            enabled: entry.enabled,
-            locked,
-            queued,
-            verifying,
-            landed,
-            rejected,
-            pending_wakes,
-            running_deploys,
-            stale_sub_refs,
-            checks_toml,
-            verify_adapter,
-            findings,
-        });
+        let health = inspect_repo(entry);
+        total_findings += health.findings.len();
+        repos.push(health);
     }
 
     let findings: Vec<String> = std::fs::read_to_string(landd_unit_path())
@@ -234,6 +121,160 @@ pub fn collect_doctor(registry_path: &Path, socket_path: &Path) -> Result<Doctor
         findings,
         total_findings,
     })
+}
+
+fn scan_fleet_route_scripts(cfg: &LandConfig, state_dir: &Path) -> Vec<String> {
+    let mut findings = Vec::new();
+    let mut fields: Vec<(&str, &str)> = vec![
+        ("verify_cmd", &cfg.verify_cmd),
+        ("pre_submit_cmd", &cfg.pre_submit_cmd),
+    ];
+    if let Some(deploy) = &cfg.deploy {
+        fields.push(("deploy.build_cmd", &deploy.build_cmd));
+    }
+    for (field, cmd) in fields {
+        for script_path in lint::extract_land_script_paths(cmd, state_dir) {
+            let Ok(content) = std::fs::read_to_string(&script_path) else {
+                continue;
+            };
+            let script_name = script_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("script");
+            if let Some(finding) = lint::stale_fleet_route_parser(field, script_name, &content) {
+                findings.push(finding);
+            }
+        }
+    }
+    findings
+}
+
+#[allow(clippy::too_many_lines)]
+fn inspect_repo(entry: RepoEntry) -> RepoHealth {
+    let mut findings = Vec::new();
+    let locked = RepoLock::is_locked(&entry.state_dir);
+    if entry.enabled && !locked {
+        findings.push("no active daemon lock on .land/daemon.lock".to_owned());
+    }
+    let checks_path = entry.repo_path.join("checks.toml");
+    let checks_toml = checks_path.is_file();
+
+    let (
+        queued,
+        verifying,
+        landed,
+        rejected,
+        pending_wakes,
+        running_deploys,
+        stale_sub_refs,
+        verify_adapter,
+    ) = match load_config(&entry.state_dir) {
+        Ok(cfg) => {
+            if let Ok(text) = std::fs::read_to_string(&checks_path) {
+                findings.extend(lint::checks_without_install(
+                    &text,
+                    &cfg.verify_cmd,
+                    cfg.no_ephemeral_worktree,
+                ));
+            }
+            findings.extend(scan_fleet_route_scripts(&cfg, &entry.state_dir));
+
+            let stale_refs = CliGitAdapter::count_submission_refs(&cfg.mirror_path);
+            if stale_refs > 50 {
+                findings.push(format!("{stale_refs} unpruned refs/land/* in mirror.git"));
+            }
+            let adapter_str = format!("{:?}", cfg.verify_adapter).to_ascii_lowercase();
+            match QueueDb::open(&cfg.db_path) {
+                Ok(db) => {
+                    let metrics = db.metrics().ok();
+                    let queued_n = metrics
+                        .as_ref()
+                        .and_then(|x| x.submissions.get(SubmissionStatus::Queued.as_str()))
+                        .copied()
+                        .unwrap_or(0);
+                    let verifying_n = metrics
+                        .as_ref()
+                        .and_then(|x| x.submissions.get(SubmissionStatus::Verifying.as_str()))
+                        .copied()
+                        .unwrap_or(0);
+                    let landed_n = metrics.as_ref().map_or(0, |x| x.landed_commits);
+                    let rejected_n = metrics
+                        .as_ref()
+                        .and_then(|x| x.submissions.get(SubmissionStatus::Rejected.as_str()))
+                        .copied()
+                        .unwrap_or(0);
+                    let pending_w = metrics.as_ref().map_or(0, |x| x.pending_notifications);
+                    let running_d = db.count_running_deploys().unwrap_or(0);
+                    if running_d > 0 && !locked {
+                        findings.push(format!("{running_d} zombie running deploy rows"));
+                    }
+                    if verifying_n > 0 && !locked {
+                        findings.push(format!("{verifying_n} stuck verifying submissions"));
+                    }
+                    let now = unix_now();
+                    let queued_at: Vec<f64> = db
+                        .next_queued(10_000, None, &[])
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|s| s.submitted_at)
+                        .collect();
+                    findings.extend(lint::stalled_queue(now, &queued_at, verifying_n));
+                    let wakes_at: Vec<f64> = db
+                        .pending_notifications()
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|s| s.updated_at)
+                        .collect();
+                    findings.extend(lint::stalled_wakes(now, &wakes_at));
+
+                    if let Ok(recent_subs) = db.list_submissions(lint::REJECT_RATE_WINDOW)
+                        && let Some(finding) = lint::high_rejection_rate(&recent_subs)
+                    {
+                        findings.push(finding);
+                    }
+                    if let Ok(recent_deploys) = db.list_deploys(50) {
+                        findings.extend(lint::consecutive_deploy_failures(&recent_deploys));
+                    }
+
+                    (
+                        queued_n,
+                        verifying_n,
+                        landed_n,
+                        rejected_n,
+                        pending_w,
+                        running_d,
+                        stale_refs,
+                        adapter_str,
+                    )
+                }
+                Err(e) => {
+                    findings.push(format!("cannot open queue.db: {e}"));
+                    (0, 0, 0, 0, 0, 0, stale_refs, adapter_str)
+                }
+            }
+        }
+        Err(e) => {
+            findings.push(format!("missing/invalid config.json: {e}"));
+            (0, 0, 0, 0, 0, 0, 0, "unknown".to_owned())
+        }
+    };
+
+    RepoHealth {
+        name: entry.name,
+        state_dir: entry.state_dir,
+        enabled: entry.enabled,
+        locked,
+        queued,
+        verifying,
+        landed,
+        rejected,
+        pending_wakes,
+        running_deploys,
+        stale_sub_refs,
+        checks_toml,
+        verify_adapter,
+        findings,
+    }
 }
 
 fn unix_now() -> f64 {
@@ -288,4 +329,261 @@ pub fn prune_stale_refs(registry_path: &Path) -> Result<usize> {
         }
     }
     Ok(pruned)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use land_core::domain::{DeployConfig, DeployStatus, PrePushGateMode, VerifyAdapterKind};
+    use land_core::store::EnqueueParams;
+
+    use super::*;
+
+    fn write_fixture_repo(
+        root: &Path,
+        verify_cmd: String,
+        pre_submit_cmd: String,
+        deploy_build_cmd: Option<String>,
+    ) -> std::result::Result<(RepoEntry, QueueDb, RepoLock), Box<dyn std::error::Error>> {
+        let repo_path = root.join("app");
+        let state_dir = repo_path.join(".land");
+        std::fs::create_dir_all(&state_dir)?;
+        let db_path = state_dir.join("queue.db");
+        let cfg = LandConfig {
+            mirror_path: state_dir.join("mirror.git"),
+            remote_url: "git@github.com:acme/app.git".to_owned(),
+            branch: "main".to_owned(),
+            db_path: db_path.clone(),
+            signing_key_path: state_dir.join("land_ed25519"),
+            max_batch: 6,
+            verify_cmd,
+            pre_submit_cmd,
+            autofix_cmd: String::new(),
+            batch_coalesce_seconds: 0.0,
+            burst_coalesce_seconds: 0.0,
+            max_interrupts: 3,
+            regen_prefixes: Vec::new(),
+            regen_cmd: String::new(),
+            no_ephemeral_worktree: false,
+            parallel_bisect: false,
+            speculative_pipeline: false,
+            verify_adapter: VerifyAdapterKind::Local,
+            pre_push_gate: PrePushGateMode::Private,
+            deploy: deploy_build_cmd.map(|build_cmd| DeployConfig {
+                env: "staging".to_owned(),
+                build_cmd,
+                release_cmd: String::new(),
+                poll_seconds: 5.0,
+                coalesce_seconds: 0.0,
+                max_failures: 3,
+                build_timeout: 600.0,
+            }),
+        };
+        std::fs::write(
+            state_dir.join("config.json"),
+            serde_json::to_string_pretty(&cfg)?,
+        )?;
+        let db = QueueDb::open(&db_path)?;
+        let lock = RepoLock::try_acquire(&state_dir)?;
+        let entry = RepoEntry {
+            name: "app".to_owned(),
+            repo_path,
+            state_dir,
+            enabled: true,
+            poll_seconds_ms: 2000,
+        };
+        Ok((entry, db, lock))
+    }
+
+    #[test]
+    fn doctor_flags_high_rejection_rate_and_passes_when_healthy()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let (entry, db, _lock) =
+            write_fixture_repo(tmp.path(), "true".to_owned(), String::new(), None)?;
+
+        // Seed 12 submissions: 4 rejected (33.3% > 25%), 8 landed.
+        for i in 1..=12i64 {
+            let sha = format!("sha-{i:04}");
+            let rf = format!("refs/land/sub/{sha}");
+            let id = db.enqueue(&EnqueueParams {
+                commit_sha: &sha,
+                source_ref: &rf,
+                agent: "test",
+                title: "change",
+                proof_ref: "",
+                lane: "default",
+                priority: 0,
+                notify_session: "",
+                now: 1000.0,
+            })?;
+            if i <= 4 {
+                let reason = if i <= 3 {
+                    "verify_failed (exit 1): FAIL rust-clippy"
+                } else {
+                    "merge_conflict: Cargo.toml"
+                };
+                db.mark_rejected(id, reason, 1001.0)?;
+            } else {
+                let mut map = BTreeMap::new();
+                map.insert(id, sha);
+                db.mark_landed(&[id], &map, 1001.0)?;
+            }
+        }
+
+        let broken = inspect_repo(entry.clone());
+        assert_eq!(broken.findings.len(), 1, "{:?}", broken.findings);
+        assert!(
+            broken.findings[0].contains("4/12 (33.3%)")
+                && broken.findings[0].contains("FAIL rust-clippy"),
+            "{}",
+            broken.findings[0]
+        );
+
+        // Land 8 more submissions so window of 20 has 4/20 = 20.0% <= 25% -> passes cleanly.
+        for i in 13..=20i64 {
+            let sha = format!("sha-{i:04}");
+            let rf = format!("refs/land/sub/{sha}");
+            let id = db.enqueue(&EnqueueParams {
+                commit_sha: &sha,
+                source_ref: &rf,
+                agent: "test",
+                title: "good",
+                proof_ref: "",
+                lane: "default",
+                priority: 0,
+                notify_session: "",
+                now: 1010.0,
+            })?;
+            let mut map = BTreeMap::new();
+            map.insert(id, sha);
+            db.mark_landed(&[id], &map, 1011.0)?;
+        }
+
+        let fixed = inspect_repo(entry);
+        assert!(
+            fixed.findings.is_empty(),
+            "expected healthy repo after recovery: {:?}",
+            fixed.findings
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn doctor_flags_stale_fleet_route_parsers_across_verify_presubmit_and_deploy_scripts()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let state_dir = tmp.path().join("app/.land");
+        std::fs::create_dir_all(&state_dir)?;
+        let verify_sh = state_dir.join("verify-local.sh");
+        let pre_sh = state_dir.join("pre-submit.sh");
+        let build_sh = state_dir.join("build-images.sh");
+
+        let broken_script = "#!/bin/sh\n\
+            fleet route --json | python3 -c 't.get(\"online\") or t.get(\"draining\")'\n";
+        std::fs::write(&verify_sh, broken_script)?;
+        std::fs::write(&pre_sh, broken_script)?;
+        std::fs::write(&build_sh, broken_script)?;
+
+        let (entry, _db, _lock) = write_fixture_repo(
+            tmp.path(),
+            format!("{} {{base}} {{head}}", verify_sh.display()),
+            format!("{} {{repo}} {{rev}}", pre_sh.display()),
+            Some(format!("{} {{sha}} {{mirror}}", build_sh.display())),
+        )?;
+
+        let broken = inspect_repo(entry.clone());
+        assert_eq!(broken.findings.len(), 3, "{:?}", broken.findings);
+        assert!(
+            broken
+                .findings
+                .iter()
+                .any(|f| f.contains("verify_cmd script verify-local.sh"))
+        );
+        assert!(
+            broken
+                .findings
+                .iter()
+                .any(|f| f.contains("pre_submit_cmd script pre-submit.sh"))
+        );
+        assert!(
+            broken
+                .findings
+                .iter()
+                .any(|f| f.contains("deploy.build_cmd script build-images.sh"))
+        );
+
+        let fixed_script = "#!/bin/sh\n\
+            fleet route --json | python3 -c 't.get(\"availability\") == \"online\"'\n";
+        std::fs::write(&verify_sh, fixed_script)?;
+        std::fs::write(&pre_sh, fixed_script)?;
+        std::fs::write(&build_sh, fixed_script)?;
+
+        let fixed = inspect_repo(entry);
+        assert!(
+            fixed.findings.is_empty(),
+            "expected 0 findings after migrating scripts to availability: {:?}",
+            fixed.findings
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn doctor_flags_three_consecutive_deploy_failures_and_clears_after_success()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let (entry, db, _lock) =
+            write_fixture_repo(tmp.path(), "true".to_owned(), String::new(), None)?;
+
+        for (idx, status) in [
+            DeployStatus::BuildFailed,
+            DeployStatus::ReleaseFailed,
+            DeployStatus::ReleaseFailed,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let sha = format!("deadbeef{idx:04}");
+            let did = db.create_deploy(&sha, "staging", 1000.0)?;
+            db.finish_deploy(
+                did,
+                status,
+                None,
+                Some(1.0),
+                None,
+                None,
+                "deploy failed",
+                1005.0,
+            )?;
+        }
+
+        let broken = inspect_repo(entry.clone());
+        assert_eq!(broken.findings.len(), 1, "{:?}", broken.findings);
+        assert!(
+            broken.findings[0].contains("deploy env 'staging' has 3 consecutive failures"),
+            "{}",
+            broken.findings[0]
+        );
+
+        let ok_id = db.create_deploy("cafebabe0001", "staging", 1020.0)?;
+        db.finish_deploy(
+            ok_id,
+            DeployStatus::Succeeded,
+            None,
+            Some(1.0),
+            Some(1.0),
+            None,
+            "ok",
+            1025.0,
+        )?;
+
+        let fixed = inspect_repo(entry);
+        assert!(
+            fixed.findings.is_empty(),
+            "expected 0 findings after succeeded deploy: {:?}",
+            fixed.findings
+        );
+        Ok(())
+    }
 }

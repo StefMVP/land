@@ -8,10 +8,12 @@ mod tests {
 
     use ephyra::prelude::*;
     use land_adapters::pre_push_gate::RepoGuardAdapter;
+    use land_adapters::verifier::build_fleet_git_mirror_args;
     use land_core::domain::{
         BatchStatus, BisectMode, DeployStatus, LandConfig, PipelineMode, PrePushGateMode,
         PriorityTier, SubmissionStatus, VerifyAdapterKind, WorktreeMode, round3, tier_cap,
     };
+    use land_core::ports::VerifyRequest;
     use land_core::signal::{
         extract_deploy_failure_lines, extract_failure_lines, format_deploy_failure_summary,
         format_failure_summary, format_wake_reason, head_chars, is_boilerplate,
@@ -502,5 +504,64 @@ mod tests {
         let non_github = format!("https://gitlab.example.com/{owner}/{repo}{suffix}");
         let non_github_ok = RepoGuardAdapter::extract_owner_repo(&non_github).is_none();
         github_ok && non_github_ok
+    }
+
+    // -----------------------------------------------------------------------
+    // 5. land-adapters::verifier::build_fleet_git_mirror_args
+    // -----------------------------------------------------------------------
+
+    #[ephyra::test(tests = 300)]
+    fn verifier_fleet_git_mirror_args_contract(
+        repo_raw: String,
+        base_raw: String,
+        tip_raw: String,
+        in_place: bool,
+    ) -> bool {
+        let clean = |s: &str, fallback: &str| -> String {
+            let v: String = s
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                .take(24)
+                .collect();
+            if v.is_empty() { fallback.to_owned() } else { v }
+        };
+        let repo = clean(&repo_raw, "repo");
+        let base = clean(&base_raw, "aaaa");
+        let tip = clean(&tip_raw, "bbbb");
+        let mirror = PathBuf::from(format!("/srv/{repo}/.land/mirror.git"));
+        let req = VerifyRequest {
+            mirror: mirror.clone(),
+            base_sha: base.clone(),
+            tip_sha: tip.clone(),
+            verify_cmd: "check --base {base} --head {head} --wt {worktree} --m {mirror}".to_owned(),
+            worktree_mode: if in_place {
+                WorktreeMode::InPlaceMirror
+            } else {
+                WorktreeMode::Ephemeral
+            },
+            slot: None,
+            repo_name: repo.clone(),
+        };
+        let argv = build_fleet_git_mirror_args(&req);
+        let mirror_s = mirror.to_string_lossy().into_owned();
+        let expected_cmd = format!("check --base {base} --head {tip} --wt . --m {mirror_s}");
+        argv.len() == 16
+            && argv[0] == "job"
+            && argv[1] == "run"
+            && argv[2] == "--repo"
+            && argv[3] == repo
+            && argv[4] == "--check"
+            && argv[5] == "land-verify"
+            && argv[6] == "--git-mirror"
+            && argv[7] == mirror_s
+            && argv[8] == "--rev"
+            && argv[9] == tip
+            && argv[10] == "--git-base"
+            && argv[11] == base
+            && argv[12] == "--"
+            && argv[13] == "sh"
+            && argv[14] == "-c"
+            && argv[15] == expected_cmd
+            && !argv.iter().any(|a| a == "--workdir")
     }
 }

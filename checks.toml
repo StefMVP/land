@@ -17,3 +17,17 @@ inputs = ["proofs/**", "scripts/run-tlc-proofs.sh"]
 cache = "tree-hash"
 cost_hint_s = 10
 run = "bash scripts/run-tlc-proofs.sh"
+
+[check.json-contracts]
+tier = "land"
+inputs = ["crates/land-cli/**", "crates/land-daemon/**", "crates/land-core/**", "crates/land-adapters/**", "Cargo.toml"]
+cache = "tree-hash"
+cost_hint_s = 10
+run = "cargo test -p land-cli --test json_contracts"
+
+[check.ephyra-labs]
+tier = "land"
+inputs = ["ephyra-labs/Cargo.toml", "ephyra-labs/src/**", "crates/land-core/**", "crates/land-adapters/**", "crates/land-git/**", "Cargo.toml"]
+cache = "tree-hash"
+cost_hint_s = 25
+run = "cd ephyra-labs && cargo test"
