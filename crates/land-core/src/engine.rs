@@ -9,7 +9,7 @@ use serde_json::json;
 
 use crate::domain::{
     BatchAssembly, BatchStatus, BisectMode, LandConfig, LandError, PipelineMode, PrePushGateMode,
-    Result, StepEvent, Submission, round3, tier_cap,
+    Result, StepEvent, Submission, join_trace_ids, round3, tier_cap,
 };
 use crate::ports::{
     ClockPort, GitPort, NoopPrePushGate, NotifierPort, PrePushGatePort, PrePushGateRequest,
@@ -30,6 +30,7 @@ pub struct SubmitOptions<'a> {
     pub skip_precheck: bool,
     pub notify_session: &'a str,
     pub set_waiting_label: bool,
+    pub trace_id: Option<&'a str>,
 }
 
 /// Core PR-less speculative batch merge-queue engine.
@@ -294,6 +295,7 @@ where
                 &commit_sha,
                 &self.config.branch,
                 &self.config.mirror_path,
+                opts.trace_id,
             )?;
             if res.exit_code != 0 {
                 let _ = self
@@ -314,6 +316,7 @@ where
             lane: opts.lane,
             priority: 0,
             notify_session: opts.notify_session,
+            trace_id: opts.trace_id,
             now: self.clock.now(),
         })?;
         if !opts.notify_session.is_empty() && opts.set_waiting_label {
@@ -322,7 +325,12 @@ where
         Ok(sub_id)
     }
 
-    fn maybe_autofix(&self, base_sha: &str, mut assembly: BatchAssembly) -> Result<BatchAssembly> {
+    fn maybe_autofix(
+        &self,
+        base_sha: &str,
+        mut assembly: BatchAssembly,
+        trace_id: Option<&str>,
+    ) -> Result<BatchAssembly> {
         if self.config.autofix_cmd.trim().is_empty() || assembly.applied_ids.is_empty() {
             return Ok(assembly);
         }
@@ -331,6 +339,7 @@ where
             base_sha,
             &assembly.tip_sha,
             &self.config.autofix_cmd,
+            trace_id,
         )?;
         if changed {
             if let Some(&last_id) = assembly.applied_ids.last() {
@@ -435,7 +444,13 @@ where
         }
     }
 
-    fn build_verify_req(&self, base_sha: &str, tip_sha: &str, slot: Option<u8>) -> VerifyRequest {
+    fn build_verify_req(
+        &self,
+        base_sha: &str,
+        tip_sha: &str,
+        slot: Option<u8>,
+        trace_id: Option<String>,
+    ) -> VerifyRequest {
         let cmd = if self.config.verify_cmd.trim().is_empty() {
             "true".to_owned()
         } else {
@@ -449,6 +464,7 @@ where
             worktree_mode: self.config.worktree_mode(),
             slot,
             repo_name: self.repo_name(),
+            trace_id,
         }
     }
 
@@ -494,8 +510,9 @@ where
         base_sha: &str,
         tip_sha: &str,
         slot: Option<u8>,
+        trace_id: Option<String>,
     ) -> Result<(i32, String, f64)> {
-        let req = self.build_verify_req(base_sha, tip_sha, slot);
+        let req = self.build_verify_req(base_sha, tip_sha, slot, trace_id);
         let gate_req = self.build_pre_push_req(base_sha, tip_sha);
         Self::verify_with_gate(
             &self.verifier,
@@ -545,12 +562,13 @@ where
             }));
         }
 
-        let assembly = self.maybe_autofix(&base_sha, assembly)?;
         let applied_subs: Vec<Submission> = queued
             .iter()
             .filter(|s| assembly.applied_ids.contains(&s.id))
             .cloned()
             .collect();
+        let batch_trace_id = join_trace_ids(applied_subs.iter().map(|s| s.trace_id.as_deref()));
+        let assembly = self.maybe_autofix(&base_sha, assembly, batch_trace_id.as_deref())?;
 
         match self.config.pipeline_mode() {
             PipelineMode::Speculative => {
@@ -576,10 +594,12 @@ where
             &base_sha,
             &assembly.tip_sha,
             &assembly.applied_ids,
+            batch_trace_id.as_deref(),
             self.clock.now(),
         )?;
 
-        let (exit_code, output, elapsed) = self.verify_tip(&base_sha, &assembly.tip_sha, None)?;
+        let (exit_code, output, elapsed) =
+            self.verify_tip(&base_sha, &assembly.tip_sha, None, batch_trace_id)?;
         if exit_code == 0 {
             let (ok, tree_sha, stale_err) = self.try_land_verified(
                 batch_id,
@@ -687,28 +707,33 @@ where
         if !assembly_b.conflicts.is_empty() || assembly_b.applied_ids.is_empty() {
             return Ok(None);
         }
-        let assembly_b = self.maybe_autofix(&assembly_a.tip_sha, assembly_b)?;
         let subs_b: Vec<Submission> = queued_b
             .iter()
             .filter(|s| assembly_b.applied_ids.contains(&s.id))
             .cloned()
             .collect();
+        let trace_a = join_trace_ids(subs_a.iter().map(|s| s.trace_id.as_deref()));
+        let trace_b = join_trace_ids(subs_b.iter().map(|s| s.trace_id.as_deref()));
+        let assembly_b = self.maybe_autofix(&assembly_a.tip_sha, assembly_b, trace_b.as_deref())?;
 
         let batch_a_id = self.db.create_batch(
             base_sha,
             &assembly_a.tip_sha,
             &assembly_a.applied_ids,
+            trace_a.as_deref(),
             self.clock.now(),
         )?;
         let batch_b_id = self.db.create_batch(
             &assembly_a.tip_sha,
             &assembly_b.tip_sha,
             &assembly_b.applied_ids,
+            trace_b.as_deref(),
             self.clock.now(),
         )?;
 
-        let req_a = self.build_verify_req(base_sha, &assembly_a.tip_sha, Some(0));
-        let req_b = self.build_verify_req(&assembly_a.tip_sha, &assembly_b.tip_sha, Some(1));
+        let req_a = self.build_verify_req(base_sha, &assembly_a.tip_sha, Some(0), trace_a);
+        let req_b =
+            self.build_verify_req(&assembly_a.tip_sha, &assembly_b.tip_sha, Some(1), trace_b);
         let gate_a = self.build_pre_push_req(base_sha, &assembly_a.tip_sha);
         let gate_b = self.build_pre_push_req(&assembly_a.tip_sha, &assembly_b.tip_sha);
         let verifier = &self.verifier;
@@ -968,15 +993,25 @@ where
             });
         }
 
-        let left_batch_id =
-            self.db
-                .create_batch(base_sha, &left_asm.tip_sha, left_ids, self.clock.now())?;
-        let right_batch_id =
-            self.db
-                .create_batch(base_sha, &right_asm.tip_sha, right_ids, self.clock.now())?;
+        let left_trace = join_trace_ids(left_subs.iter().map(|s| s.trace_id.as_deref()));
+        let right_trace = join_trace_ids(right_subs.iter().map(|s| s.trace_id.as_deref()));
+        let left_batch_id = self.db.create_batch(
+            base_sha,
+            &left_asm.tip_sha,
+            left_ids,
+            left_trace.as_deref(),
+            self.clock.now(),
+        )?;
+        let right_batch_id = self.db.create_batch(
+            base_sha,
+            &right_asm.tip_sha,
+            right_ids,
+            right_trace.as_deref(),
+            self.clock.now(),
+        )?;
 
-        let left_req = self.build_verify_req(base_sha, &left_asm.tip_sha, Some(0));
-        let right_req = self.build_verify_req(base_sha, &right_asm.tip_sha, Some(1));
+        let left_req = self.build_verify_req(base_sha, &left_asm.tip_sha, Some(0), left_trace);
+        let right_req = self.build_verify_req(base_sha, &right_asm.tip_sha, Some(1), right_trace);
         let left_gate = self.build_pre_push_req(base_sha, &left_asm.tip_sha);
         let right_gate = self.build_pre_push_req(base_sha, &right_asm.tip_sha);
         let verifier = &self.verifier;

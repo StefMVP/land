@@ -94,3 +94,17 @@ timeout = 120
 mutants = [
     "tests/sim_mutants/rust-no-wake-backoff.patch",
 ]
+
+[[target]]
+id = "rust-land-burst-conflict"
+cmd = ["env", "CARGO_TARGET_DIR=target/sim-burst-conflict", "cargo", "run", "--quiet", "--bin", "land-sim", "--", "--scenario", "burst-conflict", "--seed", "{seed}"]
+sources = [
+    "crates/land-core/src/store.rs",
+    "crates/land-core/src/engine.rs",
+    "crates/land-cli/src/bin/land_sim.rs",
+]
+seeds = 6
+timeout = 120
+mutants = [
+    "tests/sim_mutants/rust-no-conflict-isolation.patch",
+]

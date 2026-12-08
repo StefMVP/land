@@ -393,7 +393,7 @@ fn deploy_crash_recovery_and_zero_build_rollback() {
     // Seed a zombie `running` deploy row directly in SQLite (daemon crash reproduction)
     let db = land_core::store::QueueDb::open(&sd.join("queue.db"))
         .unwrap_or_else(|e| panic!("open db: {e}"));
-    let _ = db.create_deploy("deadbeef", "staging", 1000.0);
+    let _ = db.create_deploy("deadbeef", "staging", None, 1000.0);
     drop(db);
 
     let sha1 = run_git(&wt, &["rev-parse", "HEAD"]);

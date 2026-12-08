@@ -102,6 +102,7 @@ fn submission_keys() -> BTreeSet<&'static str> {
         "status",
         "submitted_at",
         "title",
+        "trace_id",
         "updated_at",
     ])
 }
@@ -283,6 +284,7 @@ fn assert_doctor_schema(doc: &Value) {
             "findings",
             "repos",
             "total_findings",
+            "trace_id",
         ])
     );
     let adapters = doc["adapters"].as_array().cloned().unwrap_or_default();
@@ -307,6 +309,7 @@ fn assert_doctor_schema(doc: &Value) {
             "enabled",
             "findings",
             "landed",
+            "latest_trace_id",
             "locked",
             "name",
             "pending_wakes",
@@ -347,6 +350,7 @@ fn seed_doctor_failures(
             lane: "default",
             priority: 0,
             notify_session: "",
+            trace_id: None,
             now: 1000.0,
         })?;
         if i <= 4 {
@@ -358,7 +362,7 @@ fn seed_doctor_failures(
         }
     }
     for i in 0..3u32 {
-        let did = db.create_deploy(&format!("badsha{i:06}"), "staging", 1000.0)?;
+        let did = db.create_deploy(&format!("badsha{i:06}"), "staging", None, 1000.0)?;
         db.finish_deploy(
             did,
             DeployStatus::ReleaseFailed,
@@ -390,13 +394,14 @@ fn clear_doctor_failures(db: &QueueDb, script: &Path) -> TestResult {
             lane: "default",
             priority: 0,
             notify_session: "",
+            trace_id: None,
             now: 1010.0,
         })?;
         let mut m = BTreeMap::new();
         m.insert(id, sha);
         db.mark_landed(&[id], &m, 1011.0)?;
     }
-    let ok_did = db.create_deploy("goodsha00001", "staging", 1020.0)?;
+    let ok_did = db.create_deploy("goodsha00001", "staging", None, 1020.0)?;
     db.finish_deploy(
         ok_did,
         DeployStatus::Succeeded,
@@ -603,6 +608,286 @@ fn verify_adapter_fleet_cli_end_to_end_uses_git_mirror_argv() -> TestResult {
             "-c",
             &format!("fleet gate run --tier land --base {base_sha} --all"),
         ]
+    );
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn fleet_trace_id_propagates_end_to_end_across_submit_verify_autofix_deploy_and_json() -> TestResult
+{
+    let tmp = tempfile::tempdir()?;
+    let (_origin, wt) = setup_git_pair(tmp.path(), "trace-app")?;
+    let wt_s = wt.to_string_lossy().into_owned();
+
+    let pre_log = tmp.path().join("pre-trace.log");
+    let fix_log = tmp.path().join("fix-trace.log");
+    let ver_log = tmp.path().join("ver-trace.log");
+    let build_log = tmp.path().join("build-trace.log");
+    let rel_log = tmp.path().join("rel-trace.log");
+
+    let pre_cmd = format!("printf '%s' \"$FLEET_TRACE_ID\" > '{}'", pre_log.display());
+    let ver_cmd = format!("printf '%s' \"$FLEET_TRACE_ID\" > '{}'", ver_log.display());
+    let (rc_init, out_init, err_init) = run_land(
+        &[
+            "init",
+            "--repo",
+            &wt_s,
+            "--verify-cmd",
+            &ver_cmd,
+            "--pre-submit-cmd",
+            &pre_cmd,
+            "--no-gate-init",
+        ],
+        &[],
+    )?;
+    assert_eq!(rc_init, 0, "init failed: {out_init}\n{err_init}");
+
+    // Configure autofix_cmd to also record FLEET_TRACE_ID.
+    let sd = wt.join(".land");
+    let sd_s = sd.to_string_lossy().into_owned();
+    let cfg_path = sd.join("config.json");
+    let mut cfg: LandConfig = serde_json::from_str(&std::fs::read_to_string(&cfg_path)?)?;
+    cfg.autofix_cmd = format!("printf '%s' \"$FLEET_TRACE_ID\" > '{}'", fix_log.display());
+    std::fs::write(&cfg_path, serde_json::to_string_pretty(&cfg)?)?;
+
+    run_git(&wt, &["add", ".gitignore"])?;
+    run_git(&wt, &["commit", "-m", "ignore .land"])?;
+    run_git(&wt, &["push", "origin", "main"])?;
+    let base_sha = run_git(&wt, &["rev-parse", "HEAD"])?;
+
+    // Commit 1 submitted with explicit FLEET_TRACE_ID.
+    run_git(&wt, &["checkout", "-b", "f1", &base_sha])?;
+    std::fs::write(wt.join("a.txt"), "a\n")?;
+    run_git(&wt, &["add", "a.txt"])?;
+    run_git(&wt, &["commit", "-m", "add a"])?;
+
+    // Commit 2 submitted with only HC_TERMINAL_ID (derives hc-<id>).
+    run_git(&wt, &["checkout", "-b", "f2", &base_sha])?;
+    std::fs::write(wt.join("b.txt"), "b\n")?;
+    run_git(&wt, &["add", "b.txt"])?;
+    run_git(&wt, &["commit", "-m", "add b"])?;
+    run_git(&wt, &["checkout", "main"])?;
+
+    let (rc_s1, out_s1, err_s1) = run_land(
+        &[
+            "--state-dir",
+            &sd_s,
+            "submit",
+            "--repo",
+            &wt_s,
+            "--ref",
+            "f1",
+        ],
+        &[("FLEET_TRACE_ID", "tr-explicit-1"), ("HC_TERMINAL_ID", "")],
+    )?;
+    assert_eq!(rc_s1, 0, "submit 1 failed: {out_s1}\n{err_s1}");
+    let s1_json: Value = serde_json::from_str(&out_s1)?;
+    assert_eq!(s1_json["trace_id"], "tr-explicit-1");
+    assert_eq!(std::fs::read_to_string(&pre_log)?, "tr-explicit-1");
+
+    let (rc_s2, out_s2, err_s2) = run_land(
+        &[
+            "--state-dir",
+            &sd_s,
+            "submit",
+            "--repo",
+            &wt_s,
+            "--ref",
+            "f2",
+        ],
+        &[("FLEET_TRACE_ID", ""), ("HC_TERMINAL_ID", "term42")],
+    )?;
+    assert_eq!(rc_s2, 0, "submit 2 failed: {out_s2}\n{err_s2}");
+    let s2_json: Value = serde_json::from_str(&out_s2)?;
+    assert_eq!(s2_json["trace_id"], "hc-term42");
+    assert_eq!(std::fs::read_to_string(&pre_log)?, "hc-term42");
+
+    // Run batches both commits together and joins trace IDs cleanly.
+    let (rc_run, out_run, err_run) = run_land(
+        &["--state-dir", &sd_s, "run"],
+        &[("FLEET_TRACE_ID", ""), ("HC_TERMINAL_ID", "")],
+    )?;
+    assert_eq!(rc_run, 0, "run failed: {out_run}\n{err_run}");
+    assert_eq!(
+        std::fs::read_to_string(&fix_log)?,
+        "tr-explicit-1,hc-term42"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&ver_log)?,
+        "tr-explicit-1,hc-term42"
+    );
+
+    // Verify status --json exposes trace_id.
+    let (status_rc, status_out, _) = run_land(&["--state-dir", &sd_s, "status", "--json"], &[])?;
+    assert_eq!(status_rc, 0);
+    let st: Value = serde_json::from_str(&status_out)?;
+    let recent = st["recent"].as_array().cloned().unwrap_or_default();
+    assert_eq!(recent.len(), 2);
+    assert_eq!(recent[0]["trace_id"], "hc-term42");
+    assert_eq!(recent[1]["trace_id"], "tr-explicit-1");
+
+    // Deploy propagates batch trace_id to build_cmd and release_cmd even without env vars.
+    let build_cmd = format!(
+        "printf '%s' \"$FLEET_TRACE_ID\" > '{}'; printf 'DEPLOY_MANIFEST={{\"sha\":\"%s\"}}\\n' '{{sha}}'",
+        build_log.display()
+    );
+    let release_cmd = format!(
+        "printf '%s' \"$FLEET_TRACE_ID\" > '{}'; printf 'STAGING_RELEASE={{\"passing\":true,\"commit_sha\":\"%s\"}}\\n' '{{sha}}'",
+        rel_log.display()
+    );
+    let (rc_dep, out_dep, err_dep) = run_land(
+        &[
+            "--state-dir",
+            &sd_s,
+            "deploy",
+            "--env",
+            "staging",
+            "--build-cmd",
+            &build_cmd,
+            "--release-cmd",
+            &release_cmd,
+        ],
+        &[("FLEET_TRACE_ID", ""), ("HC_TERMINAL_ID", "")],
+    )?;
+    assert_eq!(rc_dep, 0, "deploy failed: {out_dep}\n{err_dep}");
+    assert_eq!(
+        std::fs::read_to_string(&build_log)?,
+        "tr-explicit-1,hc-term42"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&rel_log)?,
+        "tr-explicit-1,hc-term42"
+    );
+
+    // Verify doctor --json exposes both top-level trace_id and repo latest_trace_id.
+    let reg_path = tmp.path().join("repos.toml");
+    let sock_path = tmp.path().join("landd.sock");
+    let xdg_dir = tmp.path().join("xdg");
+    std::fs::create_dir_all(&xdg_dir)?;
+    let _lock = RepoLock::try_acquire(&sd)?;
+    let mut reg = RepoRegistry::default();
+    reg.upsert(RepoEntry {
+        name: "trace-app".to_owned(),
+        repo_path: wt.clone(),
+        state_dir: sd.clone(),
+        enabled: true,
+        poll_seconds_ms: 2000,
+    });
+    reg.save(&reg_path)?;
+    let reg_s = reg_path.to_string_lossy().into_owned();
+    let sock_s = sock_path.to_string_lossy().into_owned();
+    let xdg_s = xdg_dir.to_string_lossy().into_owned();
+    let (rc_doc, out_doc, err_doc) = run_land(
+        &[
+            "doctor",
+            "--json",
+            "--registry",
+            &reg_s,
+            "--socket",
+            &sock_s,
+        ],
+        &[
+            ("XDG_CONFIG_HOME", xdg_s.as_str()),
+            ("FLEET_TRACE_ID", "tr-doctor-99"),
+        ],
+    )?;
+    assert_eq!(rc_doc, 0, "doctor failed: {out_doc}\n{err_doc}");
+    let doc: Value = serde_json::from_str(&out_doc)?;
+    assert_eq!(doc["trace_id"], "tr-doctor-99");
+    assert_eq!(doc["repos"][0]["latest_trace_id"], "hc-term42");
+    Ok(())
+}
+
+#[test]
+fn multi_commit_batch_isolates_single_conflict_and_lands_clean_siblings() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let (_origin, wt) = setup_git_pair(tmp.path(), "conflict-iso")?;
+    let wt_s = wt.to_string_lossy().into_owned();
+
+    let (rc_init, out_init, err_init) = run_land(
+        &[
+            "init",
+            "--repo",
+            &wt_s,
+            "--verify-cmd",
+            "true",
+            "--no-gate-init",
+        ],
+        &[],
+    )?;
+    assert_eq!(rc_init, 0, "init failed: {out_init}\n{err_init}");
+
+    run_git(&wt, &["add", ".gitignore"])?;
+    run_git(&wt, &["commit", "-m", "ignore .land"])?;
+    run_git(&wt, &["push", "origin", "main"])?;
+    let base_sha = run_git(&wt, &["rev-parse", "HEAD"])?;
+
+    // Commit A: edits shared.txt line 1 -> lands cleanly.
+    run_git(&wt, &["checkout", "-b", "branch-a", &base_sha])?;
+    std::fs::write(wt.join("shared.txt"), "from-a\n")?;
+    run_git(&wt, &["add", "shared.txt"])?;
+    run_git(&wt, &["commit", "-m", "commit A"])?;
+
+    // Commit B: also creates shared.txt with conflicting content -> conflicts with A!
+    run_git(&wt, &["checkout", "-b", "branch-b", &base_sha])?;
+    std::fs::write(wt.join("shared.txt"), "from-b-conflict\n")?;
+    run_git(&wt, &["add", "shared.txt"])?;
+    run_git(&wt, &["commit", "-m", "commit B conflicting"])?;
+
+    // Commit C: edits independent file c.txt -> must still land with A in the same batch!
+    run_git(&wt, &["checkout", "-b", "branch-c", &base_sha])?;
+    std::fs::write(wt.join("c.txt"), "from-c\n")?;
+    run_git(&wt, &["add", "c.txt"])?;
+    run_git(&wt, &["commit", "-m", "commit C"])?;
+    run_git(&wt, &["checkout", "main"])?;
+
+    let sd_s = wt.join(".land").to_string_lossy().into_owned();
+    let mut ids = Vec::new();
+    for branch in ["branch-a", "branch-b", "branch-c"] {
+        let (rc, out, err) = run_land(
+            &[
+                "--state-dir",
+                &sd_s,
+                "submit",
+                "--repo",
+                &wt_s,
+                "--ref",
+                branch,
+            ],
+            &[],
+        )?;
+        assert_eq!(rc, 0, "submit {branch} failed: {out}\n{err}");
+        let id = serde_json::from_str::<Value>(&out)?["submission_id"]
+            .as_i64()
+            .unwrap_or(0);
+        ids.push(id);
+    }
+
+    let (rc_run, out_run, err_run) = run_land(&["--state-dir", &sd_s, "run"], &[])?;
+    assert_eq!(rc_run, 0, "run failed: {out_run}\n{err_run}");
+    let run_val: Value = serde_json::from_str(&out_run)?;
+    assert_eq!(run_val["metrics"]["verify_runs"], 1);
+    assert_eq!(run_val["metrics"]["landed_commits"], 2);
+
+    let db = QueueDb::open(&wt.join(".land/queue.db"))?;
+    assert_eq!(
+        db.get_submission(ids[0])?.map(|s| s.status.as_str()),
+        Some("landed")
+    );
+    let sub_b = db.get_submission(ids[1])?.ok_or("missing sub B")?;
+    assert_eq!(sub_b.status.as_str(), "rejected");
+    assert!(
+        sub_b
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.starts_with("merge_conflict:")),
+        "expected merge_conflict reason, got {:?}",
+        sub_b.reason
+    );
+    assert_eq!(
+        db.get_submission(ids[2])?.map(|s| s.status.as_str()),
+        Some("landed")
     );
     Ok(())
 }

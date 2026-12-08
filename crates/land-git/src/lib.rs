@@ -125,6 +125,43 @@ impl CliGitAdapter {
         Ok(paths)
     }
 
+    /// Fallback clean 3-way rebase in an ephemeral worktree when `git merge-tree` reports a
+    /// trivial context/EOL conflict. Never picks a side (`ours`/`theirs`) and succeeds only when
+    /// `git cherry-pick --no-commit` exits 0 with zero unmerged index entries.
+    fn try_clean_three_way_rebase(
+        mirror: &Path,
+        base_rev: &str,
+        commit_sha: &str,
+    ) -> Result<Option<String>> {
+        let wt_guard = EphemeralWorktree::create(mirror, base_rev, "land-rebase-")?;
+        let wt = wt_guard.path();
+        let cp = Command::new("git")
+            .arg("-C")
+            .arg(wt)
+            .args([
+                "cherry-pick",
+                "--no-commit",
+                "-X",
+                "diff-algorithm=patience",
+                "-X",
+                "ignore-space-at-eol",
+                commit_sha,
+            ])
+            .output()?;
+        if !cp.status.success() {
+            return Ok(None);
+        }
+        let unmerged = Self::run_git(wt, &["ls-files", "-u"])?;
+        if !unmerged.is_empty() {
+            return Ok(None);
+        }
+        let tree_sha = Self::run_git(wt, &["write-tree"])?;
+        if tree_sha.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(tree_sha))
+    }
+
     fn resolve_generated_conflict(
         mirror: &Path,
         base_rev: &str,
@@ -278,6 +315,13 @@ impl GitPort for CliGitAdapter {
         for sub in submissions {
             let (mut tree_sha, mut err) =
                 Self::check_cherry_pick_tree(mirror, &current, &sub.commit_sha)?;
+            if tree_sha.is_none()
+                && let Ok(Some(rebased_tree)) =
+                    Self::try_clean_three_way_rebase(mirror, &current, &sub.commit_sha)
+            {
+                tree_sha = Some(rebased_tree);
+                err.clear();
+            }
             if tree_sha.is_none() && !regen_prefixes.is_empty() && !regen_cmd.trim().is_empty() {
                 let (regen_tree, regen_err) = Self::resolve_generated_conflict(
                     mirror,
@@ -318,6 +362,7 @@ impl GitPort for CliGitAdapter {
         base_sha: &str,
         tip_sha: &str,
         autofix_cmd: &str,
+        trace_id: Option<&str>,
     ) -> Result<(String, bool, String)> {
         if autofix_cmd.trim().is_empty() {
             return Ok((tip_sha.to_owned(), false, String::new()));
@@ -331,10 +376,12 @@ impl GitPort for CliGitAdapter {
             .replace("{head}", tip_sha)
             .replace("{worktree}", &wt_str)
             .replace("{mirror}", &mirror.to_string_lossy());
-        let proc = Command::new("sh")
-            .args(["-c", &cmd])
-            .current_dir(wt)
-            .output()?;
+        let mut proc_cmd = Command::new("sh");
+        proc_cmd.args(["-c", &cmd]).current_dir(wt);
+        if let Some(tid) = trace_id.map(str::trim).filter(|s| !s.is_empty()) {
+            proc_cmd.env("FLEET_TRACE_ID", tid);
+        }
+        let proc = proc_cmd.output()?;
         if !proc.status.success() {
             let out = format!(
                 "{}\n{}",

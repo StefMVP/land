@@ -42,6 +42,7 @@ pub struct InitOptions {
     pub verify_cmd: Option<String>,
     pub pre_submit_cmd: Option<String>,
     pub batch_coalesce_seconds: Option<f64>,
+    pub burst_coalesce_seconds: Option<f64>,
     pub verify_adapter: Option<VerifyAdapterKind>,
     pub no_gate_init: bool,
     pub no_pre_submit: bool,
@@ -122,6 +123,7 @@ pub struct InitSummary {
     pub verify_cmd: String,
     pub pre_submit_cmd: String,
     pub batch_coalesce_seconds: f64,
+    pub burst_coalesce_seconds: f64,
     pub verify_adapter: VerifyAdapterKind,
     pub config: PathBuf,
     pub pub_key: PathBuf,
@@ -444,6 +446,22 @@ fn init_or_repair_land_inner(opts: &InitOptions, fleet_available: bool) -> Resul
         }
     }
 
+    let burst_coalesce_seconds = if let Some(b) = opts.burst_coalesce_seconds {
+        b.max(0.0)
+    } else if let Some(prev) = &existing {
+        if prev.burst_coalesce_seconds > 0.0 {
+            prev.burst_coalesce_seconds
+        } else if batch_coalesce_seconds > 0.0 && register_daemon {
+            (batch_coalesce_seconds * 2.5).min(15.0)
+        } else {
+            0.0
+        }
+    } else if batch_coalesce_seconds > 0.0 {
+        (batch_coalesce_seconds * 2.5).min(15.0)
+    } else {
+        0.0
+    };
+
     let desired = LandConfig {
         mirror_path: mirror_path.clone(),
         remote_url: remote_url.clone(),
@@ -461,16 +479,7 @@ fn init_or_repair_land_inner(opts: &InitOptions, fleet_available: bool) -> Resul
             .map(|c| c.autofix_cmd.clone())
             .unwrap_or_default(),
         batch_coalesce_seconds,
-        burst_coalesce_seconds: existing.as_ref().map_or_else(
-            || {
-                if batch_coalesce_seconds > 0.0 {
-                    (batch_coalesce_seconds * 2.5).min(15.0)
-                } else {
-                    0.0
-                }
-            },
-            |c| c.burst_coalesce_seconds,
-        ),
+        burst_coalesce_seconds,
         max_interrupts: existing.as_ref().map_or(3, |c| c.max_interrupts),
         regen_prefixes: existing
             .as_ref()
@@ -585,6 +594,7 @@ fn init_or_repair_land_inner(opts: &InitOptions, fleet_available: bool) -> Resul
         verify_cmd,
         pre_submit_cmd,
         batch_coalesce_seconds,
+        burst_coalesce_seconds,
         verify_adapter,
         config: cfg_path,
         pub_key,

@@ -468,6 +468,7 @@ mod tests {
             interrupt_count: 0,
             submitted_at: 1000.0,
             updated_at: 1000.0,
+            trace_id: None,
         }
     }
 
@@ -484,6 +485,7 @@ mod tests {
             summary: summary.map(str::to_owned),
             created_at: 1000.0,
             finished_at: Some(1010.0),
+            trace_id: None,
         }
     }
 

@@ -61,6 +61,22 @@ ConflictReject(s) ==
     /\ mirrorRefs' = mirrorRefs \ {s}
     /\ UNCHANGED <<interrupts, inBatch, receipted, waitLabel, notified>>
 
+\* Multi-commit batch assembly with conflict isolation: conflicting subset C is
+\* rejected and pruned while non-conflicting siblings B enter verifying together.
+AssembleBatchWithConflicts(B, C) ==
+    /\ inBatch = {}
+    /\ B # {}
+    /\ C # {}
+    /\ B \cap C = {}
+    /\ (B \cup C) \subseteq {s \in Subs : status[s] = "queued"}
+    /\ status' = [s \in Subs |->
+          IF s \in B THEN "verifying"
+          ELSE IF s \in C THEN "rejected"
+          ELSE status[s]]
+    /\ inBatch' = B
+    /\ mirrorRefs' = mirrorRefs \ C
+    /\ UNCHANGED <<interrupts, receipted, waitLabel, notified>>
+
 VerifyPassLand ==
     /\ inBatch # {}
     /\ receipted' = receipted \cup inBatch
@@ -109,6 +125,7 @@ FlushNotify(s) ==
 
 Next ==
     \/ \E B \in SUBSET Subs : StartBatch(B)
+    \/ \E B \in SUBSET Subs, C \in SUBSET Subs : AssembleBatchWithConflicts(B, C)
     \/ \E s \in Subs : CancelQueued(s)
     \/ \E s \in Subs : ConflictReject(s)
     \/ VerifyPassLand
@@ -158,5 +175,8 @@ TerminalPrunesMirrorRef ==
 
 ActiveRetainsMirrorRef ==
     \A s \in Subs : status[s] \notin Terminal => s \in mirrorRefs
+
+ConflictDoesNotRejectBatchMembers ==
+    \A s \in inBatch : status[s] = "verifying" /\ s \in mirrorRefs
 
 =============================================================================

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use land_adapters::lock::RepoLock;
 use land_adapters::which_bin;
-use land_core::domain::{LandConfig, Result, SubmissionStatus};
+use land_core::domain::{LandConfig, Result, SubmissionStatus, resolve_trace_id_from_env};
 use land_core::ports::GitPort;
 use land_core::registry::{RepoEntry, RepoRegistry, load_config};
 use land_core::store::QueueDb;
@@ -31,6 +31,7 @@ pub struct RepoHealth {
     pub stale_sub_refs: usize,
     pub checks_toml: bool,
     pub verify_adapter: String,
+    pub latest_trace_id: Option<String>,
     pub findings: Vec<String>,
 }
 
@@ -48,6 +49,7 @@ pub struct DoctorReport {
     pub daemon_online: bool,
     pub daemon_pid: Option<u32>,
     pub daemon_uptime_seconds: Option<u64>,
+    pub trace_id: Option<String>,
     pub adapters: Vec<AdapterCheck>,
     pub repos: Vec<RepoHealth>,
     /// Machine-level findings, such as a fragile `landd` unit.
@@ -130,6 +132,7 @@ pub fn collect_doctor(registry_path: &Path, socket_path: &Path) -> Result<Doctor
         daemon_online,
         daemon_pid,
         daemon_uptime_seconds,
+        trace_id: resolve_trace_id_from_env(),
         adapters,
         repos,
         findings,
@@ -182,6 +185,7 @@ fn inspect_repo(entry: RepoEntry) -> RepoHealth {
         running_deploys,
         stale_sub_refs,
         verify_adapter,
+        latest_trace_id,
     ) = match load_config(&entry.state_dir) {
         Ok(cfg) => {
             if let Ok(text) = std::fs::read_to_string(&checks_path) {
@@ -263,6 +267,8 @@ fn inspect_repo(entry: RepoEntry) -> RepoHealth {
                         findings.extend(lint::consecutive_deploy_failures(&recent_deploys));
                     }
 
+                    let latest_trace = db.latest_trace_id().ok().flatten();
+
                     (
                         queued_n,
                         verifying_n,
@@ -272,17 +278,18 @@ fn inspect_repo(entry: RepoEntry) -> RepoHealth {
                         running_d,
                         stale_refs,
                         adapter_str,
+                        latest_trace,
                     )
                 }
                 Err(e) => {
                     findings.push(format!("cannot open queue.db: {e}"));
-                    (0, 0, 0, 0, 0, 0, stale_refs, adapter_str)
+                    (0, 0, 0, 0, 0, 0, stale_refs, adapter_str, None)
                 }
             }
         }
         Err(e) => {
             findings.push(format!("missing/invalid config.json: {e}"));
-            (0, 0, 0, 0, 0, 0, 0, "unknown".to_owned())
+            (0, 0, 0, 0, 0, 0, 0, "unknown".to_owned(), None)
         }
     };
 
@@ -300,6 +307,7 @@ fn inspect_repo(entry: RepoEntry) -> RepoHealth {
         stale_sub_refs,
         checks_toml,
         verify_adapter,
+        latest_trace_id,
         findings,
     }
 }
@@ -499,6 +507,7 @@ mod tests {
                 lane: "default",
                 priority: 0,
                 notify_session: "",
+                trace_id: None,
                 now: 1000.0,
             })?;
             if i <= 4 {
@@ -537,6 +546,7 @@ mod tests {
                 lane: "default",
                 priority: 0,
                 notify_session: "",
+                trace_id: None,
                 now: 1010.0,
             })?;
             let mut map = BTreeMap::new();
@@ -628,7 +638,7 @@ mod tests {
         .enumerate()
         {
             let sha = format!("deadbeef{idx:04}");
-            let did = db.create_deploy(&sha, "staging", 1000.0)?;
+            let did = db.create_deploy(&sha, "staging", None, 1000.0)?;
             db.finish_deploy(
                 did,
                 status,
@@ -649,7 +659,7 @@ mod tests {
             broken.findings[0]
         );
 
-        let ok_id = db.create_deploy("cafebabe0001", "staging", 1020.0)?;
+        let ok_id = db.create_deploy("cafebabe0001", "staging", None, 1020.0)?;
         db.finish_deploy(
             ok_id,
             DeployStatus::Succeeded,

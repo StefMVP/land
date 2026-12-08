@@ -31,6 +31,7 @@ use serde_json::{Value, json};
 enum Scenario {
     Lifecycle,
     Coalesce,
+    BurstConflict,
     Deploy,
     Pipeline,
     PrePushGate,
@@ -184,6 +185,7 @@ impl GitPort for &SimGit {
         _b: &str,
         tip: &str,
         _c: &str,
+        _t: Option<&str>,
     ) -> Result<(String, bool, String)> {
         Ok((tip.to_owned(), false, String::new()))
     }
@@ -265,6 +267,7 @@ impl PreSubmitPort for SimPreSubmit {
         _s: &str,
         _b: &str,
         _m: &Path,
+        _t: Option<&str>,
     ) -> Result<PreSubmitResult> {
         Ok(PreSubmitResult {
             exit_code: 0,
@@ -431,6 +434,7 @@ fn run_lifecycle(seed: u64) -> u8 {
             lane: "default",
             priority: 0,
             notify_session: "sess-1",
+            trace_id: None,
             now: clock.now(),
         }) else {
             return 2;
@@ -449,7 +453,7 @@ fn run_lifecycle(seed: u64) -> u8 {
     for crash_round in 0..3 {
         let _ = engine
             .db
-            .create_batch("base0000", "tip-crash", &[crash_id], clock.now());
+            .create_batch("base0000", "tip-crash", &[crash_id], None, clock.now());
         clock.advance(1.0);
         let Ok(tripped) = engine.recover_in_flight() else {
             return 2;
@@ -546,6 +550,7 @@ fn run_wake_backoff(seed: u64) -> u8 {
         lane: "default",
         priority: 0,
         notify_session: "busy-session",
+        trace_id: None,
         now: clock.now(),
     }) else {
         return 2;
@@ -655,6 +660,7 @@ fn run_coalesce(seed: u64) -> u8 {
             lane: "default",
             priority: 0,
             notify_session: "",
+            trace_id: None,
             now: clock.now(),
         });
         let Ok(w) = engine.coalesce_wait(None) else {
@@ -703,6 +709,7 @@ fn run_coalesce(seed: u64) -> u8 {
         lane: "default",
         priority: PriorityTier::Hotfix.priority_value(),
         notify_session: "",
+        trace_id: None,
         now: clock.now(),
     });
     let Ok(w_prio) = engine.coalesce_wait(None) else {
@@ -722,7 +729,7 @@ fn run_coalesce(seed: u64) -> u8 {
 #[derive(Debug)]
 struct SimBuilder;
 impl BuilderPort for SimBuilder {
-    fn build(&self, _m: &Path, sha: &str) -> Result<BuildResult> {
+    fn build(&self, _m: &Path, sha: &str, _t: Option<&str>) -> Result<BuildResult> {
         Ok(BuildResult {
             ok: true,
             manifest: Some(json!({"sha": sha, "digest": format!("sha256:{sha}")})),
@@ -734,7 +741,7 @@ impl BuilderPort for SimBuilder {
 #[derive(Debug)]
 struct SimReleaser;
 impl ReleaserPort for SimReleaser {
-    fn release(&self, sha: &str, manifest: &Value) -> Result<ReleaseResult> {
+    fn release(&self, sha: &str, manifest: &Value, _t: Option<&str>) -> Result<ReleaseResult> {
         Ok(ReleaseResult {
             ok: true,
             proof: json!({"passing": true, "commit_sha": sha, "manifest": manifest}),
@@ -756,7 +763,10 @@ fn run_deploy(seed: u64) -> u8 {
     };
 
     // Simulate a crashed zombie `running` deploy row before restart.
-    let Ok(zombie_id) = eng.db.create_deploy("crashed-sha", "staging", clock.now()) else {
+    let Ok(zombie_id) = eng
+        .db
+        .create_deploy("crashed-sha", "staging", None, clock.now())
+    else {
         return 2;
     };
     clock.advance(5.0);
@@ -895,6 +905,7 @@ fn run_pipeline(seed: u64) -> u8 {
             lane: "default",
             priority: 0,
             notify_session: "sess-pipe",
+            trace_id: None,
             now: clock.now(),
         }) else {
             return 2;
@@ -1025,6 +1036,7 @@ fn run_pre_push_gate(seed: u64) -> u8 {
             lane: "default",
             priority: 0,
             notify_session: "sess-gate",
+            trace_id: None,
             now: clock.now(),
         }) else {
             return 2;
@@ -1068,11 +1080,192 @@ fn run_pre_push_gate(seed: u64) -> u8 {
     0
 }
 
+/// Adaptive burst batching + conflict isolation:
+/// Concurrent arrivals inside `burst_coalesce_seconds` coalesce into a single batch,
+/// and a single conflicting submission is rejected without rejecting its clean siblings.
+#[allow(clippy::too_many_lines)]
+fn run_burst_conflict(seed: u64) -> u8 {
+    let mut rng = Rng::new(seed);
+    let Ok(tmp) = tempfile::tempdir() else {
+        return 2;
+    };
+    let clock = SimClock::new(6000.0);
+    let conflict_sha = format!("conflict-burst-{seed}");
+    let git = SimGit::new(BTreeSet::from([conflict_sha.clone()]));
+    let verifier = SimVerifier {
+        bad_markers: BTreeSet::new(),
+        runs: Mutex::new(0),
+    };
+    let notifier = SimNotifier::default();
+    let mut cfg = make_cfg(tmp.path(), 3.0);
+    cfg.burst_coalesce_seconds = 7.5;
+
+    let Ok(engine) = LandEngine::new(
+        cfg,
+        &git,
+        &verifier,
+        SimPreSubmit,
+        SimSigner,
+        &notifier,
+        &clock,
+    ) else {
+        return 2;
+    };
+
+    let total = 4usize;
+    let conflict_pos = 1 + usize::try_from(rng.range(2)).unwrap_or(0); // middle position (1 or 2)
+    let mut all_ids = Vec::new();
+    let mut conflict_id = 0i64;
+    for i in 0..total {
+        let sha = if i == conflict_pos {
+            conflict_sha.clone()
+        } else {
+            format!("clean-burst-{seed}-{i}")
+        };
+        let rf = format!("refs/land/sub/{sha}");
+        git.add_ref(&rf);
+        let trace = format!("tr-burst-{seed}-{i}");
+        let Ok(id) = engine.db.enqueue(&EnqueueParams {
+            commit_sha: &sha,
+            source_ref: &rf,
+            agent: "sim",
+            title: &sha,
+            proof_ref: "",
+            lane: "default",
+            priority: 0,
+            notify_session: "sess-burst",
+            trace_id: Some(&trace),
+            now: clock.now(),
+        }) else {
+            return 2;
+        };
+        if i == conflict_pos {
+            conflict_id = id;
+        }
+        all_ids.push(id);
+
+        let Ok(wait) = engine.coalesce_wait(None) else {
+            return 2;
+        };
+        if i == 0 && (wait - 3.0).abs() > 1e-6 {
+            return fail_invariant(
+                "burst_base_window_single",
+                &format!("expected 3.0s base wait for first arrival, got {wait}"),
+            );
+        }
+        if i == 1 && wait <= 3.0 {
+            return fail_invariant(
+                "burst_widens_on_concurrent_arrival",
+                &format!("expected adaptive burst wait > 3.0s on 2nd arrival, got {wait}"),
+            );
+        }
+        clock.advance(2.0);
+    }
+
+    // Advance past burst window so the whole 4-commit wave seals into 1 batch.
+    clock.advance(8.0);
+    let Ok(wait_done) = engine.coalesce_wait(None) else {
+        return 2;
+    };
+    if wait_done > 0.0 {
+        return fail_invariant(
+            "burst_seals_after_window",
+            &format!("expected 0.0 wait after burst window, got {wait_done}"),
+        );
+    }
+
+    let Ok(Some(ev)) = engine.step(None) else {
+        return fail_invariant("burst_step_produces_event", "expected step event");
+    };
+    match ev {
+        StepEvent::Landed {
+            landed_ids,
+            conflicted_ids,
+            ..
+        } => {
+            if conflicted_ids != vec![conflict_id] {
+                return fail_invariant(
+                    "conflict_isolates_only_offender",
+                    &format!("expected conflicted_ids=[{conflict_id}], got {conflicted_ids:?}"),
+                );
+            }
+            let expected_landed: Vec<i64> = all_ids
+                .iter()
+                .copied()
+                .filter(|id| *id != conflict_id)
+                .collect();
+            if landed_ids != expected_landed {
+                return fail_invariant(
+                    "conflict_isolates_only_offender",
+                    &format!(
+                        "expected clean siblings {expected_landed:?} to land, got {landed_ids:?}"
+                    ),
+                );
+            }
+        }
+        other => {
+            return fail_invariant(
+                "conflict_isolates_only_offender",
+                &format!("expected StepEvent::Landed with clean siblings, got {other:?}"),
+            );
+        }
+    }
+
+    let runs = verifier.runs.lock().map_or(99, |g| *g);
+    if runs != 1 {
+        return fail_invariant(
+            "burst_coalesce_batches_wave",
+            &format!("expected 1 verify run for 4-commit burst wave, got {runs}"),
+        );
+    }
+
+    let wakes = notifier.wakes.lock().map(|g| g.clone()).unwrap_or_default();
+    for &id in &all_ids {
+        let Ok(Some(sub)) = engine.db.get_submission(id) else {
+            return 2;
+        };
+        let expected = if id == conflict_id {
+            SubmissionStatus::Rejected
+        } else {
+            SubmissionStatus::Landed
+        };
+        if sub.status != expected {
+            return fail_invariant(
+                "conflict_isolates_only_offender",
+                &format!("sub {id} expected {expected}, got {}", sub.status),
+            );
+        }
+        let w = wakes.get(&id).copied().unwrap_or(0);
+        if w != 1 {
+            return fail_invariant(
+                "conflict_isolation_exact_once_wake",
+                &format!("sub {id} received {w} wakes (expected 1)"),
+            );
+        }
+    }
+
+    if git.active_ref_count() != 0 {
+        return fail_invariant(
+            "conflict_isolation_prunes_all_refs",
+            &format!(
+                "{} stale refs left after conflict isolation",
+                git.active_ref_count()
+            ),
+        );
+    }
+
+    emit(
+        &json!({"event": "pass", "scenario": "burst-conflict", "seed": seed, "verify_runs": runs}),
+    );
+    0
+}
+
 fn main() -> ExitCode {
     let args = Args::parse();
     let code = match args.scenario {
         Scenario::Lifecycle => run_lifecycle(args.seed),
         Scenario::Coalesce => run_coalesce(args.seed),
+        Scenario::BurstConflict => run_burst_conflict(args.seed),
         Scenario::Deploy => run_deploy(args.seed),
         Scenario::Pipeline => run_pipeline(args.seed),
         Scenario::PrePushGate => run_pre_push_gate(args.seed),
@@ -1119,6 +1312,7 @@ mod tests {
             lane: "default",
             priority: 0,
             notify_session: "",
+            trace_id: None,
             now: clock.now(),
         })?;
         assert!((engine.coalesce_wait(None)? - 2.0).abs() < 1e-6);
@@ -1145,6 +1339,7 @@ mod tests {
                 lane: "default",
                 priority: 0,
                 notify_session: "",
+                trace_id: None,
                 now: clock.now(),
             })?;
             if i == 1 {

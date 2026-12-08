@@ -1,0 +1,13 @@
+diff --git a/crates/land-core/src/engine.rs b/crates/land-core/src/engine.rs
+index 1111111..2222222 100644
+--- a/crates/land-core/src/engine.rs
++++ b/crates/land-core/src/engine.rs
+@@ -556,7 +556,7 @@ impl<G, V, P, S, N, C> LandEngine<G, V, P, S, N, C>
+             let _ = self.flush_notifications()?;
+         }
+ 
+-        if assembly.applied_ids.is_empty() {
++        if !conflicted_ids.is_empty() || assembly.applied_ids.is_empty() {
+             return Ok(Some(StepEvent::AllConflicted {
+                 rejected_ids: conflicted_ids,
+             }));

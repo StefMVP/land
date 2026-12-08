@@ -17,6 +17,7 @@ use land_adapters::verifier::{AdaptiveVerifier, ShellPreSubmitAdapter};
 use land_core::deploy::DeployEngine;
 use land_core::domain::{
     DeployEvent, LandError, PrePushGateMode, PriorityTier, SubmissionStatus, VerifyAdapterKind,
+    resolve_trace_id_from_env,
 };
 use land_core::engine::{LandEngine, RECEIPT_NOTES_REF, SubmitOptions};
 use land_core::ports::{ClockPort, GitPort, ReceiptSignerPort, SystemClock};
@@ -84,6 +85,8 @@ enum Commands {
         pre_submit_cmd: Option<String>,
         #[arg(long)]
         batch_coalesce_seconds: Option<f64>,
+        #[arg(long)]
+        burst_coalesce_seconds: Option<f64>,
         #[arg(long, value_enum)]
         verify_adapter: Option<AdapterArg>,
         #[arg(long)]
@@ -168,6 +171,8 @@ enum Commands {
         verify_cmd: Option<String>,
         #[arg(long)]
         batch_coalesce_seconds: Option<f64>,
+        #[arg(long)]
+        burst_coalesce_seconds: Option<f64>,
     },
     /// Run the single multi-repo async `landd` daemon
     Daemon {
@@ -348,6 +353,7 @@ fn run_cli(cli: Cli) -> Result<u8> {
             verify_cmd,
             pre_submit_cmd,
             batch_coalesce_seconds,
+            burst_coalesce_seconds,
             verify_adapter,
             no_gate_init,
             no_pre_submit,
@@ -386,6 +392,7 @@ fn run_cli(cli: Cli) -> Result<u8> {
                 verify_cmd,
                 pre_submit_cmd,
                 batch_coalesce_seconds,
+                burst_coalesce_seconds,
                 verify_adapter: verify_adapter.map(Into::into),
                 no_gate_init,
                 no_pre_submit,
@@ -425,6 +432,7 @@ fn run_cli(cli: Cli) -> Result<u8> {
             } else {
                 notify_session.unwrap_or_else(current_notify_session)
             };
+            let trace_id = resolve_trace_id_from_env();
             let opts = SubmitOptions {
                 rev: &rev,
                 agent: &agent,
@@ -433,6 +441,7 @@ fn run_cli(cli: Cli) -> Result<u8> {
                 skip_precheck,
                 notify_session: &session,
                 set_waiting_label: !wait,
+                trace_id: trace_id.as_deref(),
             };
             let repo_abs = if repo.is_absolute() {
                 repo
@@ -472,11 +481,16 @@ fn run_cli(cli: Cli) -> Result<u8> {
                 return wait_for_submission(&resolved_state, sub_id, timeout, poll_seconds);
             }
             let row = engine.db.get_submission(sub_id)?;
-            let ns = row.map(|r| r.notify_session).unwrap_or_default();
+            let ns = row
+                .as_ref()
+                .map(|r| r.notify_session.clone())
+                .unwrap_or_default();
+            let stored_trace = row.and_then(|r| r.trace_id);
             let mut out = json!({
                 "submission_id": sub_id,
                 "status": "queued",
                 "notify_session": ns,
+                "trace_id": stored_trace,
                 "daemon": daemon.as_str(),
             });
             if daemon == Registration::NoDaemon {
@@ -558,6 +572,7 @@ fn run_cli(cli: Cli) -> Result<u8> {
             max_batch,
             verify_cmd,
             batch_coalesce_seconds,
+            burst_coalesce_seconds,
         } => {
             let resolved_state = resolve_state_dir(&cli.state_dir);
             let mut cfg = load_config(&resolved_state)?;
@@ -569,6 +584,9 @@ fn run_cli(cli: Cli) -> Result<u8> {
             }
             if let Some(bc) = batch_coalesce_seconds {
                 cfg.batch_coalesce_seconds = bc.max(0.0);
+            }
+            if let Some(br) = burst_coalesce_seconds {
+                cfg.burst_coalesce_seconds = br.max(0.0);
             }
             if daemon {
                 let rt = tokio::runtime::Builder::new_multi_thread()

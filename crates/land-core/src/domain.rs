@@ -425,6 +425,7 @@ pub struct Submission {
     pub interrupt_count: u32,
     pub submitted_at: f64,
     pub updated_at: f64,
+    pub trace_id: Option<String>,
 }
 
 /// One verification batch row.
@@ -440,6 +441,7 @@ pub struct Batch {
     pub summary: Option<String>,
     pub created_at: f64,
     pub finished_at: Option<f64>,
+    pub trace_id: Option<String>,
 }
 
 /// One post-land deploy row.
@@ -456,6 +458,7 @@ pub struct Deploy {
     pub summary: Option<String>,
     pub created_at: f64,
     pub finished_at: Option<f64>,
+    pub trace_id: Option<String>,
 }
 
 /// Result of in-memory linear rebase assembly.
@@ -623,4 +626,50 @@ pub fn round3(v: f64) -> f64 {
 /// Canonical tier cap for bisect/requeue priority clamping within a 100-point band.
 pub const fn tier_cap(priority: i64) -> i64 {
     (priority / 100) * 100 + 99
+}
+
+/// Resolve unified `FLEET_TRACE_ID` from explicit value or derive cleanly from `HC_TERMINAL_ID`.
+/// Returns `None` only when both are unset or blank.
+pub fn resolve_trace_id(
+    fleet_trace_id: Option<&str>,
+    hc_terminal_id: Option<&str>,
+) -> Option<String> {
+    if let Some(tid) = fleet_trace_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(tid.to_owned());
+    }
+    hc_terminal_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|id| {
+            if id.starts_with("hc-") {
+                id.to_owned()
+            } else {
+                format!("hc-{id}")
+            }
+        })
+}
+
+/// Capture unified `FLEET_TRACE_ID` from the process environment (falling back to `HC_TERMINAL_ID`).
+pub fn resolve_trace_id_from_env() -> Option<String> {
+    resolve_trace_id(
+        std::env::var("FLEET_TRACE_ID").ok().as_deref(),
+        std::env::var("HC_TERMINAL_ID").ok().as_deref(),
+    )
+}
+
+/// Deterministically join unique non-empty trace IDs across a batch's submissions.
+pub fn join_trace_ids<'a>(ids: impl IntoIterator<Item = Option<&'a str>>) -> Option<String> {
+    let mut unique: Vec<&str> = Vec::new();
+    for raw in ids.into_iter().flatten() {
+        for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if !unique.contains(&part) {
+                unique.push(part);
+            }
+        }
+    }
+    if unique.is_empty() {
+        None
+    } else {
+        Some(unique.join(","))
+    }
 }

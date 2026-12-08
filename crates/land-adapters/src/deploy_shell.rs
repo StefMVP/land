@@ -16,6 +16,7 @@ fn run_with_timeout(
     cmd: &str,
     timeout: Duration,
     stdin_text: Option<&str>,
+    trace_id: Option<&str>,
 ) -> Result<(i32, String, String, bool)> {
     // Use `timeout -k 5 <secs>` when available so the entire subprocess tree terminates cleanly with zero `unsafe`.
     let secs = timeout.as_secs().max(1).to_string();
@@ -28,6 +29,9 @@ fn run_with_timeout(
         c.args(["-c", cmd]);
         c
     };
+    if let Some(tid) = trace_id.map(str::trim).filter(|s| !s.is_empty()) {
+        command.env("FLEET_TRACE_ID", tid);
+    }
     command
         .stdin(if stdin_text.is_some() {
             Stdio::piped()
@@ -82,12 +86,17 @@ impl ShellBuilderAdapter {
 }
 
 impl BuilderPort for ShellBuilderAdapter {
-    fn build(&self, mirror: &Path, commit_sha: &str) -> Result<BuildResult> {
+    fn build(
+        &self,
+        mirror: &Path,
+        commit_sha: &str,
+        trace_id: Option<&str>,
+    ) -> Result<BuildResult> {
         let cmd = self
             .cmd_template
             .replace("{sha}", commit_sha)
             .replace("{mirror}", &mirror.to_string_lossy());
-        let (rc, stdout, stderr, _) = run_with_timeout(&cmd, self.timeout, None)?;
+        let (rc, stdout, stderr, _) = run_with_timeout(&cmd, self.timeout, None, trace_id)?;
         let mut manifest: Option<Value> = None;
         for line in stdout.lines() {
             if let Some(rest) = line.strip_prefix("DEPLOY_MANIFEST=")
@@ -134,10 +143,16 @@ impl ShellReleaserAdapter {
 }
 
 impl ReleaserPort for ShellReleaserAdapter {
-    fn release(&self, commit_sha: &str, manifest: &Value) -> Result<ReleaseResult> {
+    fn release(
+        &self,
+        commit_sha: &str,
+        manifest: &Value,
+        trace_id: Option<&str>,
+    ) -> Result<ReleaseResult> {
         let cmd = self.cmd_template.replace("{sha}", commit_sha);
         let stdin_json = serde_json::to_string(manifest)?;
-        let (rc, stdout, stderr, _) = run_with_timeout(&cmd, self.timeout, Some(&stdin_json))?;
+        let (rc, stdout, stderr, _) =
+            run_with_timeout(&cmd, self.timeout, Some(&stdin_json), trace_id)?;
         let mut proof = json!({});
         for line in stdout.lines() {
             if let Some(rest) = line

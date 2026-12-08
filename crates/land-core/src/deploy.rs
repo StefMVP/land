@@ -5,7 +5,9 @@ use std::time::Instant;
 
 use serde_json::{Value, json};
 
-use crate::domain::{DeployEvent, DeployStatus, LandConfig, LandError, Result, round3};
+use crate::domain::{
+    DeployEvent, DeployStatus, LandConfig, LandError, Result, resolve_trace_id_from_env, round3,
+};
 use crate::ports::{BuilderPort, ClockPort, GitPort, ReceiptSignerPort, ReleaserPort};
 use crate::signal::{
     format_deploy_failure_summary, is_deterministic_env_error, is_transient_registry_error,
@@ -107,12 +109,20 @@ where
             }
         }
 
-        let deploy_id = self.db.create_deploy(&sha, env, self.clock.now())?;
+        let trace_id = self
+            .db
+            .trace_id_for_commit(&sha)?
+            .or_else(resolve_trace_id_from_env);
+        let deploy_id = self
+            .db
+            .create_deploy(&sha, env, trace_id.as_deref(), self.clock.now())?;
         let t0 = Instant::now();
         let mut attempts = 0u32;
         let build_res = loop {
             attempts += 1;
-            let res = self.builder.build(&self.config.mirror_path, &sha)?;
+            let res = self
+                .builder
+                .build(&self.config.mirror_path, &sha, trace_id.as_deref())?;
             if res.ok
                 || attempts > transient_retries
                 || is_deterministic_env_error(&res.output)
@@ -189,7 +199,7 @@ where
         };
 
         let t1 = Instant::now();
-        let rel = releaser.release(&sha, &manifest)?;
+        let rel = releaser.release(&sha, &manifest, trace_id.as_deref())?;
         let rel_s = t1.elapsed().as_secs_f64();
         let verified = rel.ok
             && rel.proof.get("passing").and_then(Value::as_bool) == Some(true)
@@ -260,6 +270,7 @@ where
     }
 
     /// Promote an already-verified immutable digest manifest from `from_env` to `target_env` with 0s build time.
+    #[allow(clippy::too_many_lines)]
     pub fn promote(
         &self,
         commit_sha: &str,
@@ -289,11 +300,18 @@ where
             ));
         };
 
-        let deploy_id = self
-            .db
-            .create_deploy(commit_sha, target_env, self.clock.now())?;
+        let trace_id = prior
+            .trace_id
+            .or_else(|| self.db.trace_id_for_commit(commit_sha).ok().flatten())
+            .or_else(resolve_trace_id_from_env);
+        let deploy_id = self.db.create_deploy(
+            commit_sha,
+            target_env,
+            trace_id.as_deref(),
+            self.clock.now(),
+        )?;
         let t0 = Instant::now();
-        let rel = releaser.release(commit_sha, &manifest)?;
+        let rel = releaser.release(commit_sha, &manifest, trace_id.as_deref())?;
         let rel_s = t0.elapsed().as_secs_f64();
         let verified = rel.ok
             && rel.proof.get("passing").and_then(Value::as_bool) == Some(true)
@@ -366,6 +384,7 @@ where
     }
 
     /// Zero-build rollback to the previous `succeeded` immutable digest manifest in `env` (or explicit `to_sha`).
+    #[allow(clippy::too_many_lines)]
     pub fn rollback(&self, env: &str, to_sha: Option<&str>) -> Result<DeployEvent> {
         let Some(releaser) = &self.releaser else {
             return Err(LandError::InvalidArg(
@@ -400,9 +419,12 @@ where
         };
         let manifest: Value = serde_json::from_str(&manifest_str)?;
         let sha = target_deploy.commit_sha;
-        let deploy_id = self.db.create_deploy(&sha, env, self.clock.now())?;
+        let trace_id = target_deploy.trace_id.or_else(resolve_trace_id_from_env);
+        let deploy_id = self
+            .db
+            .create_deploy(&sha, env, trace_id.as_deref(), self.clock.now())?;
         let t0 = Instant::now();
-        let rel = releaser.release(&sha, &manifest)?;
+        let rel = releaser.release(&sha, &manifest, trace_id.as_deref())?;
         let rel_s = t0.elapsed().as_secs_f64();
         let verified = rel.ok
             && rel.proof.get("passing").and_then(Value::as_bool) == Some(true)

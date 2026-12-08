@@ -322,6 +322,7 @@ mod tests {
                         lane: "default",
                         priority: prio,
                         notify_session: sess,
+                        trace_id: None,
                         now,
                     }) else {
                         return false;
@@ -344,7 +345,7 @@ mod tests {
                     }
                     if !queued.is_empty() {
                         let ids: Vec<i64> = queued.iter().map(|s| s.id).collect();
-                        let Ok(bid) = db.create_batch("base", "tip", &ids, now) else {
+                        let Ok(bid) = db.create_batch("base", "tip", &ids, None, now) else {
                             return false;
                         };
                         active_batch = Some((bid, ids));
@@ -541,6 +542,7 @@ mod tests {
             },
             slot: None,
             repo_name: repo.clone(),
+            trace_id: None,
         };
         let argv = build_fleet_git_mirror_args(&req);
         let mirror_s = mirror.to_string_lossy().into_owned();

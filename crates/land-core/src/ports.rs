@@ -54,6 +54,7 @@ pub trait GitPort: Send + Sync {
         base_sha: &str,
         tip_sha: &str,
         autofix_cmd: &str,
+        trace_id: Option<&str>,
     ) -> Result<(String, bool, String)>;
 
     fn attach_receipt_note(
@@ -122,6 +123,7 @@ pub struct VerifyRequest {
     pub worktree_mode: WorktreeMode,
     pub slot: Option<u8>,
     pub repo_name: String,
+    pub trace_id: Option<String>,
 }
 
 /// Output of `VerifierPort::verify`.
@@ -153,6 +155,7 @@ pub trait PreSubmitPort: Send + Sync {
         commit_sha: &str,
         branch: &str,
         mirror_path: &Path,
+        trace_id: Option<&str>,
     ) -> Result<PreSubmitResult>;
 }
 
@@ -209,7 +212,8 @@ pub struct BuildResult {
 
 /// Builds immutable release artifacts/digests for a landed commit.
 pub trait BuilderPort: Send + Sync {
-    fn build(&self, mirror: &Path, commit_sha: &str) -> Result<BuildResult>;
+    fn build(&self, mirror: &Path, commit_sha: &str, trace_id: Option<&str>)
+    -> Result<BuildResult>;
 }
 
 /// Output of a deploy release step.
@@ -222,7 +226,12 @@ pub struct ReleaseResult {
 
 /// Releases an immutable digest manifest to a target environment.
 pub trait ReleaserPort: Send + Sync {
-    fn release(&self, commit_sha: &str, manifest: &Value) -> Result<ReleaseResult>;
+    fn release(
+        &self,
+        commit_sha: &str,
+        manifest: &Value,
+        trace_id: Option<&str>,
+    ) -> Result<ReleaseResult>;
 }
 
 /// Optional check-graph bootstrap port (`fleet gate init --write` when installed, or no-op).

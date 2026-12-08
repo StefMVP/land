@@ -133,6 +133,9 @@ impl LocalShellVerifier {
         if let Some(slot) = req.slot {
             proc.env("LAND_VERIFY_SLOT", slot.to_string());
         }
+        if let Some(trace_id) = req.trace_id.as_deref().filter(|s| !s.trim().is_empty()) {
+            proc.env("FLEET_TRACE_ID", trace_id);
+        }
         let out = proc.output()?;
         Ok(finish_verify_output(&out, started))
     }
@@ -159,6 +162,9 @@ impl LocalShellVerifier {
                 }
                 if let Some(slot) = req.slot {
                     proc.env("LAND_VERIFY_SLOT", slot.to_string());
+                }
+                if let Some(trace_id) = req.trace_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                    proc.env("FLEET_TRACE_ID", trace_id);
                 }
                 let out = proc.output()?;
                 Ok(finish_verify_output(&out, started))
@@ -214,6 +220,7 @@ impl PreSubmitPort for ShellPreSubmitAdapter {
         commit_sha: &str,
         branch: &str,
         mirror_path: &Path,
+        trace_id: Option<&str>,
     ) -> Result<PreSubmitResult> {
         let cmd = cmd_template
             .replace("{repo}", &repo_path.to_string_lossy())
@@ -226,6 +233,9 @@ impl PreSubmitPort for ShellPreSubmitAdapter {
             if k.starts_with("GIT_") {
                 proc.env_remove(&k);
             }
+        }
+        if let Some(tid) = trace_id.map(str::trim).filter(|s| !s.is_empty()) {
+            proc.env("FLEET_TRACE_ID", tid);
         }
         let out = proc.output()?;
         let combined = format!(
@@ -262,6 +272,7 @@ mod tests {
             worktree_mode,
             slot: Some(1),
             repo_name: "demo-repo".to_owned(),
+            trace_id: None,
         }
     }
 
@@ -276,6 +287,7 @@ mod tests {
             worktree_mode: WorktreeMode::Ephemeral,
             slot: None,
             repo_name: "demo-repo".to_owned(),
+            trace_id: None,
         };
 
         let argv = build_fleet_git_mirror_args(&req);

@@ -32,7 +32,8 @@ CREATE TABLE IF NOT EXISTS submissions (
     notified_at REAL,
     interrupt_count INTEGER NOT NULL DEFAULT 0,
     submitted_at REAL NOT NULL,
-    updated_at REAL NOT NULL
+    updated_at REAL NOT NULL,
+    trace_id TEXT
 );
 
 CREATE TABLE IF NOT EXISTS batches (
@@ -45,7 +46,8 @@ CREATE TABLE IF NOT EXISTS batches (
     exit_code INTEGER,
     summary TEXT,
     created_at REAL NOT NULL,
-    finished_at REAL
+    finished_at REAL,
+    trace_id TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_submissions_status ON submissions(status, priority DESC, id ASC);
@@ -61,7 +63,8 @@ CREATE TABLE IF NOT EXISTS deploys (
     receipt_json TEXT,
     summary TEXT,
     created_at REAL NOT NULL,
-    finished_at REAL
+    finished_at REAL,
+    trace_id TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_deploys_env_status ON deploys(env, status, id DESC);
@@ -85,6 +88,7 @@ pub struct EnqueueParams<'a> {
     pub lane: &'a str,
     pub priority: i64,
     pub notify_session: &'a str,
+    pub trace_id: Option<&'a str>,
     pub now: f64,
 }
 
@@ -109,54 +113,82 @@ impl QueueDb {
         &self.path
     }
 
-    fn migrate_schema(&self) -> Result<()> {
-        let mut stmt = self.conn.prepare("PRAGMA table_info(submissions)")?;
-        let cols: Vec<String> = stmt
+    fn table_columns(&self, table: &str) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let cols = stmt
             .query_map([], |row| row.get::<_, String>(1))?
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        if !cols.iter().any(|c| c == "notify_session") {
+        Ok(cols)
+    }
+
+    fn migrate_schema(&self) -> Result<()> {
+        let sub_cols = self.table_columns("submissions")?;
+        if !sub_cols.iter().any(|c| c == "notify_session") {
             self.conn.execute(
                 "ALTER TABLE submissions ADD COLUMN notify_session TEXT NOT NULL DEFAULT ''",
                 [],
             )?;
         }
-        if !cols.iter().any(|c| c == "notified_at") {
+        if !sub_cols.iter().any(|c| c == "notified_at") {
             self.conn
                 .execute("ALTER TABLE submissions ADD COLUMN notified_at REAL", [])?;
         }
-        if !cols.iter().any(|c| c == "interrupt_count") {
+        if !sub_cols.iter().any(|c| c == "interrupt_count") {
             self.conn.execute(
                 "ALTER TABLE submissions ADD COLUMN interrupt_count INTEGER NOT NULL DEFAULT 0",
                 [],
             )?;
         }
+        if !sub_cols.iter().any(|c| c == "trace_id") {
+            self.conn
+                .execute("ALTER TABLE submissions ADD COLUMN trace_id TEXT", [])?;
+        }
+
+        let batch_cols = self.table_columns("batches")?;
+        if !batch_cols.iter().any(|c| c == "trace_id") {
+            self.conn
+                .execute("ALTER TABLE batches ADD COLUMN trace_id TEXT", [])?;
+        }
+
+        let deploy_cols = self.table_columns("deploys")?;
+        if !deploy_cols.iter().any(|c| c == "trace_id") {
+            self.conn
+                .execute("ALTER TABLE deploys ADD COLUMN trace_id TEXT", [])?;
+        }
         Ok(())
     }
 
     pub fn enqueue(&self, p: &EnqueueParams<'_>) -> Result<i64> {
-        let existing: Option<(i64, String)> = self
+        let clean_trace = p.trace_id.map(str::trim).filter(|s| !s.is_empty());
+        let existing: Option<(i64, String, Option<String>)> = self
             .conn
             .query_row(
-                "SELECT id, notify_session FROM submissions
+                "SELECT id, notify_session, trace_id FROM submissions
                  WHERE commit_sha = ?1 AND status IN ('queued', 'verifying')
                  ORDER BY id DESC LIMIT 1",
                 params![p.commit_sha],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?;
-        if let Some((existing_id, existing_session)) = existing {
+        if let Some((existing_id, existing_session, existing_trace)) = existing {
             if !p.notify_session.is_empty() && existing_session.is_empty() {
                 self.conn.execute(
                     "UPDATE submissions SET notify_session = ?1, updated_at = ?2 WHERE id = ?3",
                     params![p.notify_session, p.now, existing_id],
                 )?;
             }
+            if clean_trace.is_some() && existing_trace.is_none() {
+                self.conn.execute(
+                    "UPDATE submissions SET trace_id = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![clean_trace, p.now, existing_id],
+                )?;
+            }
             return Ok(existing_id);
         }
         self.conn.execute(
             "INSERT INTO submissions
-                (commit_sha, source_ref, agent, title, proof_ref, lane, status, priority, notify_session, submitted_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                (commit_sha, source_ref, agent, title, proof_ref, lane, status, priority, notify_session, submitted_at, updated_at, trace_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 p.commit_sha,
                 p.source_ref,
@@ -169,6 +201,7 @@ impl QueueDb {
                 p.notify_session,
                 p.now,
                 p.now,
+                clean_trace,
             ],
         )?;
         Ok(self.conn.last_insert_rowid())
@@ -387,18 +420,21 @@ impl QueueDb {
         base_sha: &str,
         tip_sha: &str,
         submission_ids: &[i64],
+        trace_id: Option<&str>,
         now: f64,
     ) -> Result<i64> {
         let ids_json = serde_json::to_string(submission_ids)?;
+        let clean_trace = trace_id.map(str::trim).filter(|s| !s.is_empty());
         self.conn.execute(
-            "INSERT INTO batches (base_sha, tip_sha, submission_ids, status, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO batches (base_sha, tip_sha, submission_ids, status, created_at, trace_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 base_sha,
                 tip_sha,
                 ids_json,
                 BatchStatus::Verifying.as_str(),
                 now,
+                clean_trace,
             ],
         )?;
         let batch_id = self.conn.last_insert_rowid();
@@ -722,10 +758,63 @@ impl QueueDb {
         Ok(u64::try_from(count).unwrap_or(0))
     }
 
-    pub fn create_deploy(&self, commit_sha: &str, env: &str, now: f64) -> Result<i64> {
+    pub fn latest_trace_id(&self) -> Result<Option<String>> {
+        let sub_trace = self
+            .conn
+            .query_row(
+                "SELECT trace_id FROM submissions WHERE trace_id IS NOT NULL AND trace_id != '' ORDER BY id DESC LIMIT 1",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        if sub_trace.is_some() {
+            return Ok(sub_trace);
+        }
+        let batch_trace = self
+            .conn
+            .query_row(
+                "SELECT trace_id FROM batches WHERE trace_id IS NOT NULL AND trace_id != '' ORDER BY id DESC LIMIT 1",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(batch_trace)
+    }
+
+    pub fn trace_id_for_commit(&self, commit_sha: &str) -> Result<Option<String>> {
+        let batch_trace = self
+            .conn
+            .query_row(
+                "SELECT trace_id FROM batches WHERE tip_sha = ?1 AND trace_id IS NOT NULL AND trace_id != '' ORDER BY id DESC LIMIT 1",
+                params![commit_sha],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        if batch_trace.is_some() {
+            return Ok(batch_trace);
+        }
+        let sub_trace = self
+            .conn
+            .query_row(
+                "SELECT trace_id FROM submissions WHERE (landed_sha = ?1 OR commit_sha = ?1) AND trace_id IS NOT NULL AND trace_id != '' ORDER BY id DESC LIMIT 1",
+                params![commit_sha],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(sub_trace)
+    }
+
+    pub fn create_deploy(
+        &self,
+        commit_sha: &str,
+        env: &str,
+        trace_id: Option<&str>,
+        now: f64,
+    ) -> Result<i64> {
+        let clean_trace = trace_id.map(str::trim).filter(|s| !s.is_empty());
         self.conn.execute(
-            "INSERT INTO deploys (commit_sha, env, status, created_at) VALUES (?1, ?2, ?3, ?4)",
-            params![commit_sha, env, DeployStatus::Running.as_str(), now],
+            "INSERT INTO deploys (commit_sha, env, status, created_at, trace_id) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![commit_sha, env, DeployStatus::Running.as_str(), now, clean_trace],
         )?;
         Ok(self.conn.last_insert_rowid())
     }
@@ -798,6 +887,7 @@ fn row_to_submission(row: &rusqlite::Row<'_>) -> rusqlite::Result<Submission> {
         interrupt_count: row.get("interrupt_count")?,
         submitted_at: row.get("submitted_at")?,
         updated_at: row.get("updated_at")?,
+        trace_id: row.get("trace_id")?,
     })
 }
 
@@ -819,6 +909,7 @@ fn row_to_batch(row: &rusqlite::Row<'_>) -> rusqlite::Result<Batch> {
         summary: row.get("summary")?,
         created_at: row.get("created_at")?,
         finished_at: row.get("finished_at")?,
+        trace_id: row.get("trace_id")?,
     })
 }
 
@@ -839,5 +930,151 @@ fn row_to_deploy(row: &rusqlite::Row<'_>) -> rusqlite::Result<Deploy> {
         summary: row.get("summary")?,
         created_at: row.get("created_at")?,
         finished_at: row.get("finished_at")?,
+        trace_id: row.get("trace_id")?,
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+    use crate::domain::{join_trace_ids, resolve_trace_id};
+
+    #[test]
+    fn trace_id_resolution_and_joining() {
+        assert_eq!(
+            resolve_trace_id(Some("tr-123"), Some("term-9")),
+            Some("tr-123".to_owned())
+        );
+        assert_eq!(
+            resolve_trace_id(Some("  "), Some("term-9")),
+            Some("hc-term-9".to_owned())
+        );
+        assert_eq!(
+            resolve_trace_id(None, Some("hc-already")),
+            Some("hc-already".to_owned())
+        );
+        assert_eq!(resolve_trace_id(None, None), None);
+        assert_eq!(resolve_trace_id(Some(""), Some("  ")), None);
+
+        assert_eq!(
+            join_trace_ids([Some("tr-a"), None, Some("tr-b, tr-a"), Some("tr-c")]),
+            Some("tr-a,tr-b,tr-c".to_owned())
+        );
+        assert_eq!(join_trace_ids([None, Some(" , ")]), None);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn legacy_queue_db_migrates_trace_id_idempotently() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("queue.db");
+        {
+            let conn = Connection::open(&db_path).expect("open legacy");
+            conn.execute_batch(
+                "CREATE TABLE submissions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    commit_sha TEXT NOT NULL,
+                    source_ref TEXT NOT NULL,
+                    agent TEXT NOT NULL DEFAULT 'agent',
+                    title TEXT NOT NULL DEFAULT '',
+                    proof_ref TEXT NOT NULL DEFAULT '',
+                    lane TEXT NOT NULL DEFAULT 'default',
+                    status TEXT NOT NULL DEFAULT 'queued',
+                    priority INTEGER NOT NULL DEFAULT 0,
+                    batch_id INTEGER,
+                    landed_sha TEXT,
+                    reason TEXT,
+                    notify_session TEXT NOT NULL DEFAULT '',
+                    notified_at REAL,
+                    interrupt_count INTEGER NOT NULL DEFAULT 0,
+                    submitted_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                CREATE TABLE batches (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    base_sha TEXT NOT NULL,
+                    tip_sha TEXT,
+                    submission_ids TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'verifying',
+                    verify_seconds REAL,
+                    exit_code INTEGER,
+                    summary TEXT,
+                    created_at REAL NOT NULL,
+                    finished_at REAL
+                );
+                CREATE TABLE deploys (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    commit_sha TEXT NOT NULL,
+                    env TEXT NOT NULL DEFAULT 'staging',
+                    status TEXT NOT NULL DEFAULT 'running',
+                    manifest_json TEXT,
+                    build_seconds REAL,
+                    release_seconds REAL,
+                    receipt_json TEXT,
+                    summary TEXT,
+                    created_at REAL NOT NULL,
+                    finished_at REAL
+                );
+                INSERT INTO submissions (commit_sha, source_ref, submitted_at, updated_at)
+                VALUES ('legacy-sha', 'refs/land/sub/legacy-sha', 100.0, 100.0);
+                INSERT INTO batches (base_sha, tip_sha, submission_ids, created_at)
+                VALUES ('base', 'tip', '[1]', 100.0);
+                INSERT INTO deploys (commit_sha, env, created_at)
+                VALUES ('tip', 'staging', 100.0);",
+            )
+            .expect("seed legacy schema");
+        }
+
+        // First open migrates all three tables.
+        let db = QueueDb::open(&db_path).expect("migrate legacy db");
+        let legacy_sub = db
+            .get_submission(1)
+            .expect("get legacy sub")
+            .expect("sub exists");
+        assert_eq!(legacy_sub.trace_id, None);
+        let legacy_batches = db.list_batches(10).expect("list batches");
+        assert_eq!(legacy_batches[0].trace_id, None);
+        let legacy_deploys = db.list_deploys(10).expect("list deploys");
+        assert_eq!(legacy_deploys[0].trace_id, None);
+
+        // Second open is idempotent and supports writing trace_id on all tables.
+        drop(db);
+        let db2 = QueueDb::open(&db_path).expect("reopen migrated db");
+        let sub2 = db2
+            .enqueue(&EnqueueParams {
+                commit_sha: "new-sha",
+                source_ref: "refs/land/sub/new-sha",
+                agent: "agent",
+                title: "new",
+                proof_ref: "",
+                lane: "default",
+                priority: 0,
+                notify_session: "",
+                trace_id: Some("tr-new"),
+                now: 200.0,
+            })
+            .expect("enqueue");
+        let row2 = db2
+            .get_submission(sub2)
+            .expect("get sub2")
+            .expect("sub2 exists");
+        assert_eq!(row2.trace_id.as_deref(), Some("tr-new"));
+
+        let bid = db2
+            .create_batch("base", "tip2", &[sub2], Some("tr-new"), 201.0)
+            .expect("create batch");
+        assert!(bid > 1);
+        assert_eq!(
+            db2.trace_id_for_commit("tip2").expect("trace for commit"),
+            Some("tr-new".to_owned())
+        );
+
+        let did = db2
+            .create_deploy("tip2", "staging", Some("tr-new"), 202.0)
+            .expect("create deploy");
+        let deploys = db2.list_deploys(5).expect("list deploys");
+        let d = deploys.iter().find(|d| d.id == did).expect("deploy exists");
+        assert_eq!(d.trace_id.as_deref(), Some("tr-new"));
+    }
 }
