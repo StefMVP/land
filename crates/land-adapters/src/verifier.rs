@@ -125,6 +125,11 @@ impl LocalShellVerifier {
         let started = Instant::now();
         let mut proc = Command::new("sh");
         proc.args(["-c", &cmd]).current_dir(dir);
+        for (k, _) in std::env::vars() {
+            if k.starts_with("GIT_") {
+                proc.env_remove(&k);
+            }
+        }
         if let Some(slot) = req.slot {
             proc.env("LAND_VERIFY_SLOT", slot.to_string());
         }
@@ -146,6 +151,11 @@ impl LocalShellVerifier {
                 proc.args(&args);
                 if cwd.is_dir() {
                     proc.current_dir(&cwd);
+                }
+                for (k, _) in std::env::vars() {
+                    if k.starts_with("GIT_") {
+                        proc.env_remove(&k);
+                    }
                 }
                 if let Some(slot) = req.slot {
                     proc.env("LAND_VERIFY_SLOT", slot.to_string());
@@ -401,6 +411,35 @@ mod tests {
         )?;
         assert_eq!(res.exit_code, 0, "unexpected output: {}", res.output);
         assert_eq!(res.output, format!("local-fallback:{}", mirror.display()));
+        Ok(())
+    }
+
+    #[test]
+    fn fleet_adapter_strips_ambient_git_env_vars()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let mirror = tmp.path().join("mirror.git");
+        std::fs::create_dir_all(&mirror)?;
+
+        let fake_fleet = tmp.path().join("fleet");
+        write_executable(
+            &fake_fleet,
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"job\" ] && [ \"$2\" = \"run\" ] && [ \"$3\" = \"--help\" ]; then\n\
+               echo 'Options: --git-mirror <PATH> --rev <REV> --git-base <BASE>'\n\
+               exit 0\n\
+             fi\n\
+             printf 'GIT_DIR=%s\\n' \"${GIT_DIR:-unset}\"\n",
+        )?;
+
+        let req = sample_req(mirror, WorktreeMode::Ephemeral);
+        let res = LocalShellVerifier::execute_with_fleet_bin(
+            &req,
+            VerifyAdapterKind::Fleet,
+            Some(&fake_fleet),
+        )?;
+        assert_eq!(res.exit_code, 0, "unexpected output: {}", res.output);
+        assert_eq!(res.output, "GIT_DIR=unset");
         Ok(())
     }
 }

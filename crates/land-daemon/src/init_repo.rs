@@ -421,7 +421,13 @@ fn init_or_repair_land_inner(opts: &InitOptions, fleet_available: bool) -> Resul
     let verify_adapter = opts
         .verify_adapter
         .or_else(|| existing.as_ref().map(|c| c.verify_adapter))
-        .unwrap_or(VerifyAdapterKind::Local);
+        .unwrap_or_else(|| {
+            if fleet_available && verify_cmd.starts_with("fleet gate ") {
+                VerifyAdapterKind::Fleet
+            } else {
+                VerifyAdapterKind::Local
+            }
+        });
 
     let pre_push_gate = opts
         .pre_push_gate
@@ -686,6 +692,10 @@ mod tests {
         assert_eq!(summary.checks_toml, ChecksGraphState::Present);
         assert_eq!(summary.verify_cmd, "true");
         assert_eq!(summary.pre_submit_cmd, "");
+        assert_eq!(
+            summary.verify_adapter,
+            land_core::domain::VerifyAdapterKind::Local
+        );
         assert_eq!(summary.daemon, DaemonRegistration::LocalOnly);
         assert!(
             !summary
@@ -714,6 +724,10 @@ mod tests {
         let summary = init_or_repair_land_inner(&opts, true).expect("init with fleet");
         assert_eq!(summary.checks_toml, ChecksGraphState::Present);
         assert!(summary.verify_cmd.starts_with("fleet gate run --tier land"));
+        assert_eq!(
+            summary.verify_adapter,
+            land_core::domain::VerifyAdapterKind::Fleet
+        );
         assert!(
             summary
                 .pre_submit_cmd
@@ -724,5 +738,9 @@ mod tests {
                 .expect("parse config");
         assert_eq!(disk_cfg.verify_cmd, summary.verify_cmd);
         assert_eq!(disk_cfg.pre_submit_cmd, summary.pre_submit_cmd);
+        assert_eq!(
+            disk_cfg.verify_adapter,
+            land_core::domain::VerifyAdapterKind::Fleet
+        );
     }
 }
