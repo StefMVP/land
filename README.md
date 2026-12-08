@@ -7,13 +7,13 @@
 
 Stop opening pull requests for your own agents' code. land tests queued commits together on the latest main and pushes the ones that pass.
 
-## Why land
+## Why
 
 - **Pull requests are for review.** When you and your agents commit all day, a pull request for each change means wait for CI, rebase, wait again. land skips all of that.
 - **Commits that arrive together are tested together.** Six commits share one test run. When the run fails, land splits the batch, finds the broken commit and sends back only that one. The rest land.
 - **Main stays green.** Each commit is tested on top of the exact main that it lands on, and the push fails if main moved in between.
 - **It runs on your machine.** One small daemon serves all your repos. Your tests run on your hardware at local speed, with no hosted service.
-- **You can prove what landed.** Each landing gets a signed receipt that ties the tested tree to the commit on main. The Security and verification section below has the details.
+- **You can prove what landed.** Each landing gets a signed receipt that ties the tested tree to the commit on main.
 
 ## How it works
 
@@ -94,8 +94,8 @@ land works with no other tool installed. Each adapter is used only when its bina
 
 | Adapter | Used for | When it is absent |
 |---|---|---|
-| `fleet` | `verify_adapter: "fleet"` runs verify through `fleet job run` | Verify runs as a local shell command |
-| `repo-guard` | `pre_push_gate` checks the batch before the push | The gate passes with no check |
+| [`fleet`](https://github.com/StefMVP/fleet) | `verify_adapter: "fleet"` runs verify through `fleet job run` | Verify runs as a local shell command |
+| [`repo-guard`](https://github.com/StefMVP/repo-guard) | `pre_push_gate` checks the batch before the push | The gate passes with no check |
 | `hc` | Tells the submitting session when its commit lands. A call that takes more than 10 s stops, and the wake retries after 60 s, so a busy session never stalls the queue. | No notification is sent |
 
 </details>
