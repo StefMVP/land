@@ -379,6 +379,7 @@ fn make_cfg(dir: &Path, coalesce: f64) -> LandConfig {
         speculative_pipeline: false,
         verify_adapter: VerifyAdapterKind::Local,
         pre_push_gate: PrePushGateMode::Disabled,
+        allow_verify_bypass_gate: false,
         deploy: None,
     }
 }
@@ -1078,4 +1079,94 @@ fn main() -> ExitCode {
         Scenario::WakeBackoff => run_wake_backoff(args.seed),
     };
     ExitCode::from(code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adaptive_coalescing_keeps_idle_single_commit_fast_and_batches_bursts()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let clock = SimClock::new(1000.0);
+        let git = SimGit::new(BTreeSet::new());
+        let verifier = SimVerifier {
+            bad_markers: BTreeSet::new(),
+            runs: Mutex::new(0),
+        };
+        let notifier = SimNotifier::default();
+        let mut cfg = make_cfg(tmp.path(), 2.0); // base_window=2s
+        cfg.burst_coalesce_seconds = 5.0; // explicit adaptive burst window (land init default)
+        let engine = LandEngine::new(
+            cfg,
+            &git,
+            &verifier,
+            SimPreSubmit,
+            SimSigner,
+            &notifier,
+            &clock,
+        )?;
+
+        // 1. Single idle commit waits only base_window (2.0s), keeping single-commit latency fast.
+        git.add_ref("refs/land/sub/single");
+        let s1 = engine.db.enqueue(&EnqueueParams {
+            commit_sha: "sha-single",
+            source_ref: "refs/land/sub/single",
+            agent: "a1",
+            title: "single",
+            proof_ref: "",
+            lane: "default",
+            priority: 0,
+            notify_session: "",
+            now: clock.now(),
+        })?;
+        assert!((engine.coalesce_wait(None)? - 2.0).abs() < 1e-6);
+        clock.advance(2.1);
+        assert_eq!(engine.coalesce_wait(None)?, 0.0);
+        let _ = engine.step(None)?;
+        assert_eq!(
+            engine.db.get_submission(s1)?.map(|s| s.status),
+            Some(SubmissionStatus::Landed)
+        );
+
+        // 2. Concurrent burst (4 commits spaced 1.5s apart): adaptive window widens to 5.0s
+        //    once queued.len() >= 2, coalescing all 4 into 1 batch with verify_runs_saved >= 3.
+        for i in 0..4 {
+            let sha = format!("sha-burst-{i}");
+            let r = format!("refs/land/sub/burst-{i}");
+            git.add_ref(&r);
+            let _ = engine.db.enqueue(&EnqueueParams {
+                commit_sha: &sha,
+                source_ref: &r,
+                agent: "a1",
+                title: "burst",
+                proof_ref: "",
+                lane: "default",
+                priority: 0,
+                notify_session: "",
+                now: clock.now(),
+            })?;
+            if i == 1 {
+                // With 2 queued, adaptive window must exceed base_window (2.0s).
+                let wait = engine.coalesce_wait(None)?;
+                assert!(
+                    wait > 2.0,
+                    "expected adaptive burst wait > 2.0s, got {wait}"
+                );
+            }
+            clock.advance(1.5);
+        }
+        clock.advance(6.0);
+        assert_eq!(engine.coalesce_wait(None)?, 0.0);
+        let _ = engine.step(None)?;
+
+        let metrics = engine.db.metrics()?;
+        assert!(
+            metrics.verify_runs_saved >= 3,
+            "expected verify_runs_saved >= 3 for 4-commit burst, got {}",
+            metrics.verify_runs_saved
+        );
+        Ok(())
+    }
 }

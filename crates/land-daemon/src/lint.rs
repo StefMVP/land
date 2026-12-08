@@ -299,6 +299,34 @@ pub fn checks_without_install(
     out
 }
 
+/// Flag repos that have a `checks.toml` check graph but whose `verify_cmd` (and any
+/// `.land/` script it invokes) bypasses `fleet gate`, unless `allow_verify_bypass_gate`
+/// is explicitly enabled in `.land/config.json`.
+pub fn verify_bypasses_fleet_gate(
+    checks_toml_exists: bool,
+    verify_cmd: &str,
+    script_contents: &[String],
+    allow_bypass: bool,
+) -> Option<String> {
+    if !checks_toml_exists || allow_bypass {
+        return None;
+    }
+    let uses_gate_in_cmd = verify_cmd.contains("fleet gate");
+    let uses_gate_in_script = script_contents.iter().any(|body| {
+        body.lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .any(|l| l.contains("fleet gate"))
+    });
+    if uses_gate_in_cmd || uses_gate_in_script {
+        return None;
+    }
+    Some(
+        "checks.toml exists but verify_cmd bypasses `fleet gate`; wire verify_cmd (or its .land script) to `fleet gate run --tier land` or set `\"allow_verify_bypass_gate\": true` in .land/config.json"
+            .to_owned(),
+    )
+}
+
 /// A `landd` unit whose `ExecStart` runs a build output inside a source checkout.
 ///
 /// `cargo clean`, a checkout move or a history rewrite removes that file, and the
@@ -616,6 +644,55 @@ PY
         assert_eq!(
             consecutive_deploy_failures(&recovered),
             Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn verify_bypasses_fleet_gate_detects_bypass_and_respects_gate_or_allowlist() {
+        // Bypass: checks.toml exists, verify_cmd runs custom script without fleet gate.
+        let bypass = verify_bypasses_fleet_gate(
+            true,
+            "/repo/.land/verify.sh {base} {head}",
+            &["#!/usr/bin/env bash\ncargo test\n".to_owned()],
+            false,
+        );
+        assert!(bypass.is_some(), "expected bypass finding");
+
+        // Wired directly in verify_cmd -> pass.
+        assert_eq!(
+            verify_bypasses_fleet_gate(
+                true,
+                "fleet gate run --tier land --base {base} --all",
+                &[],
+                false,
+            ),
+            None
+        );
+
+        // Wired inside .land/verify.sh -> pass.
+        assert_eq!(
+            verify_bypasses_fleet_gate(
+                true,
+                "/repo/.land/verify.sh {base} {head}",
+                &[
+                    "#!/usr/bin/env bash\nfleet gate run --tier land --base \"$1\" --all\n"
+                        .to_owned()
+                ],
+                false,
+            ),
+            None
+        );
+
+        // Explicitly allowlisted -> pass.
+        assert_eq!(
+            verify_bypasses_fleet_gate(true, "bash scripts/custom.sh", &[], true,),
+            None
+        );
+
+        // No checks.toml -> pass.
+        assert_eq!(
+            verify_bypasses_fleet_gate(false, "cargo test", &[], false),
+            None
         );
     }
 }

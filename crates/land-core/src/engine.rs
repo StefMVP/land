@@ -238,10 +238,18 @@ where
             return Ok(0.0);
         }
         let burst = self.config.burst_coalesce_seconds;
-        let window = if queued.len() >= 2 && burst > 0.0 {
-            base_window.max(burst)
-        } else {
+        let window = if burst > 0.0 {
+            if queued.len() >= 2 {
+                base_window.max(burst)
+            } else {
+                base_window
+            }
+        } else if queued.len() >= 2 {
             base_window
+        } else {
+            // Idle single commit: half the base window for fast latency;
+            // concurrent arrivals widen to the full base window (preserving 2x base cap).
+            base_window * 0.5
         };
         let now = self.clock.now();
         let newest_ts = queued

@@ -334,6 +334,7 @@ fn default_verify_cmd() -> String {
 }
 
 /// Repo `.land/config.json` (backward-compatible with Python `land`).
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LandConfig {
     pub mirror_path: PathBuf,
@@ -369,6 +370,8 @@ pub struct LandConfig {
     pub verify_adapter: VerifyAdapterKind,
     #[serde(default)]
     pub pre_push_gate: PrePushGateMode,
+    #[serde(default)]
+    pub allow_verify_bypass_gate: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deploy: Option<DeployConfig>,
 }

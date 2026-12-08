@@ -455,7 +455,16 @@ fn init_or_repair_land_inner(opts: &InitOptions, fleet_available: bool) -> Resul
             .map(|c| c.autofix_cmd.clone())
             .unwrap_or_default(),
         batch_coalesce_seconds,
-        burst_coalesce_seconds: existing.as_ref().map_or(0.0, |c| c.burst_coalesce_seconds),
+        burst_coalesce_seconds: existing.as_ref().map_or_else(
+            || {
+                if batch_coalesce_seconds > 0.0 {
+                    (batch_coalesce_seconds * 2.5).min(15.0)
+                } else {
+                    0.0
+                }
+            },
+            |c| c.burst_coalesce_seconds,
+        ),
         max_interrupts: existing.as_ref().map_or(3, |c| c.max_interrupts),
         regen_prefixes: existing
             .as_ref()
@@ -470,6 +479,9 @@ fn init_or_repair_land_inner(opts: &InitOptions, fleet_available: bool) -> Resul
         speculative_pipeline: existing.as_ref().is_some_and(|c| c.speculative_pipeline),
         verify_adapter,
         pre_push_gate,
+        allow_verify_bypass_gate: existing
+            .as_ref()
+            .is_some_and(|c| c.allow_verify_bypass_gate),
         deploy: existing.as_ref().and_then(|c| c.deploy.clone()),
     };
 

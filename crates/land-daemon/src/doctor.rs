@@ -98,18 +98,32 @@ pub fn collect_doctor(registry_path: &Path, socket_path: &Path) -> Result<Doctor
     let reg = RepoRegistry::load(registry_path)?;
     let mut repos = Vec::new();
     let mut total_findings = 0usize;
+    let mut registered_state_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut search_roots: Vec<PathBuf> = Vec::new();
 
     for entry in reg.repos {
+        registered_state_dirs.insert(canonical_or_self(&entry.state_dir));
+        if let Some(parent) = entry.repo_path.parent() {
+            let p = canonical_or_self(parent);
+            if !search_roots.contains(&p) {
+                search_roots.push(p);
+            }
+        }
         let health = inspect_repo(entry);
         total_findings += health.findings.len();
         repos.push(health);
     }
 
-    let findings: Vec<String> = std::fs::read_to_string(landd_unit_path())
+    let mut findings: Vec<String> = std::fs::read_to_string(landd_unit_path())
         .ok()
         .and_then(|unit| lint::fragile_service_exec(&unit))
         .into_iter()
         .collect();
+    findings.extend(find_unregistered_local_repos(
+        &registered_state_dirs,
+        &search_roots,
+        registry_path,
+    ));
     total_findings += findings.len();
 
     Ok(DoctorReport {
@@ -176,6 +190,19 @@ fn inspect_repo(entry: RepoEntry) -> RepoHealth {
                     &cfg.verify_cmd,
                     cfg.no_ephemeral_worktree,
                 ));
+            }
+            let verify_scripts: Vec<String> =
+                lint::extract_land_script_paths(&cfg.verify_cmd, &entry.state_dir)
+                    .into_iter()
+                    .filter_map(|p| std::fs::read_to_string(p).ok())
+                    .collect();
+            if let Some(bypass) = lint::verify_bypasses_fleet_gate(
+                checks_toml,
+                &cfg.verify_cmd,
+                &verify_scripts,
+                cfg.allow_verify_bypass_gate,
+            ) {
+                findings.push(bypass);
             }
             findings.extend(scan_fleet_route_scripts(&cfg, &entry.state_dir));
 
@@ -277,6 +304,61 @@ fn inspect_repo(entry: RepoEntry) -> RepoHealth {
     }
 }
 
+fn canonical_or_self(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn find_unregistered_local_repos(
+    registered_state_dirs: &HashSet<PathBuf>,
+    search_roots: &[PathBuf],
+    registry_path: &Path,
+) -> Vec<String> {
+    let mut discovered: Vec<PathBuf> = Vec::new();
+    let mut seen_state_dirs: HashSet<PathBuf> = HashSet::new();
+
+    for root in search_roots {
+        let Ok(entries) = std::fs::read_dir(root) else {
+            continue;
+        };
+        for ent in entries.flatten() {
+            let repo_dir = ent.path();
+            if !repo_dir.is_dir() {
+                continue;
+            }
+            let name = ent.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str.starts_with('.')
+                || matches!(
+                    name_str.as_ref(),
+                    "_archive" | "target" | "node_modules" | "dist" | "build"
+                )
+            {
+                continue;
+            }
+            let state_dir = repo_dir.join(".land");
+            if state_dir.join("config.json").is_file() {
+                let canon = canonical_or_self(&state_dir);
+                if !registered_state_dirs.contains(&canon) && seen_state_dirs.insert(canon) {
+                    discovered.push(repo_dir);
+                }
+            }
+        }
+    }
+
+    discovered.sort();
+    discovered
+        .into_iter()
+        .map(|repo_dir| {
+            format!(
+                "unregistered local land repo: {} has .land/config.json but is missing from {} (run `land init --repo {} --register`)",
+                repo_dir.display(),
+                registry_path.display(),
+                repo_dir.display(),
+            )
+        })
+        .collect()
+}
+
 fn unix_now() -> f64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -370,6 +452,7 @@ mod tests {
             speculative_pipeline: false,
             verify_adapter: VerifyAdapterKind::Local,
             pre_push_gate: PrePushGateMode::Private,
+            allow_verify_bypass_gate: false,
             deploy: deploy_build_cmd.map(|build_cmd| DeployConfig {
                 env: "staging".to_owned(),
                 build_cmd,
@@ -583,6 +666,60 @@ mod tests {
             fixed.findings.is_empty(),
             "expected 0 findings after succeeded deploy: {:?}",
             fixed.findings
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn doctor_flags_checks_toml_bypass_and_unregistered_sibling_repo()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let (entry, _db, _lock) = write_fixture_repo(
+            tmp.path(),
+            "bash scripts/custom.sh".to_owned(),
+            String::new(),
+            None,
+        )?;
+        std::fs::write(entry.repo_path.join("checks.toml"), "presets = []\n")?;
+
+        let bypass = inspect_repo(entry.clone());
+        assert!(
+            bypass
+                .findings
+                .iter()
+                .any(|f| f.contains("bypasses `fleet gate`")),
+            "expected bypass finding, got: {:?}",
+            bypass.findings
+        );
+
+        // Create an unregistered sibling repo with .land/config.json.
+        let orphan_land = tmp.path().join("orphan-repo/.land");
+        std::fs::create_dir_all(&orphan_land)?;
+        std::fs::write(orphan_land.join("config.json"), "{}\n")?;
+
+        // Also create an _archive repo that must be ignored.
+        let archived = tmp.path().join("_archive/old/.land");
+        std::fs::create_dir_all(&archived)?;
+        std::fs::write(archived.join("config.json"), "{}\n")?;
+
+        let reg_path = tmp.path().join("repos.toml");
+        let mut reg = RepoRegistry::default();
+        reg.upsert(entry.clone());
+        reg.save(&reg_path)?;
+
+        let report = collect_doctor(&reg_path, &tmp.path().join("missing.sock"))?;
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.contains("unregistered local land repo") && f.contains("orphan-repo")),
+            "expected unregistered orphan-repo finding, got: {:?}",
+            report.findings
+        );
+        assert!(
+            !report.findings.iter().any(|f| f.contains("_archive")),
+            "must ignore _archive dirs: {:?}",
+            report.findings
         );
         Ok(())
     }
