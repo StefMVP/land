@@ -5,16 +5,15 @@
 
 # land
 
-A merge queue for trunk. One Rust daemon on your machine batches your commits, tests them once, signs a receipt and pushes.
+Stop opening pull requests for your own agents' code. land tests queued commits together on the latest main and pushes the ones that pass.
 
 ## Why land
 
-- **Trunk, not pull requests.** You submit a commit. land tests it on top of the latest trunk and pushes it.
-- **One test run per batch.** Submissions that arrive together merge in memory and share one verify run. A failed batch bisects, so only the bad commit is rejected.
-- **Fast local verify.** A bare mirror keeps fetches small. On Btrfs, each verify worktree is an O(1) subvolume snapshot.
-- **Signed proof of each landing.** Each landed batch gets an Ed25519 `SSHSIG` receipt as a git note. `land verify-receipt` checks it against the tree.
-- **Trunk never moves under you.** The push uses `--force-with-lease` and sends trunk and receipt notes in one atomic push.
-- **No external service.** One binary, one SQLite file per repo, one `landd` daemon for all repos. Deploy and rollback are optional.
+- **Pull requests are for review.** When you and your agents commit all day, a pull request for each change means wait for CI, rebase, wait again. land skips all of that.
+- **Commits that arrive together are tested together.** Six commits share one test run. When the run fails, land splits the batch, finds the broken commit and sends back only that one. The rest land.
+- **Main stays green.** Each commit is tested on top of the exact main that it lands on, and the push fails if main moved in between.
+- **It runs on your machine.** One small daemon serves all your repos. Your tests run on your hardware at local speed, with no hosted service.
+- **You can prove what landed.** Each landing gets a signed receipt that ties the tested tree to the commit on main. The Security and verification section below has the details.
 
 ## How it works
 
@@ -24,7 +23,7 @@ A merge queue for trunk. One Rust daemon on your machine batches your commits, t
   <img src="docs/readme/flow-light.webp" alt="land submit and the queue feed one verify run in landd. A passing batch is signed and pushed. A failing batch is split and the bad commit is rejected." width="100%">
 </picture>
 
-`land submit` pushes your commit to a ref in the local bare mirror and wakes `landd` through a Unix socket. `landd` collects submissions for a short coalesce window, merges them in memory with `git merge-tree`, and runs your verify command once in an ephemeral worktree. When the batch passes, `landd` signs a receipt and pushes. When it fails, `landd` splits the batch, rejects the bad commit and requeues the rest.
+`land submit` pushes your commit to a ref in the local bare mirror and wakes `landd` through a Unix socket. `landd` collects submissions for a short coalesce window, merges them in memory with `git merge-tree`, and runs your verify command once in an ephemeral worktree. A bare mirror keeps fetches small, and on Btrfs each verify worktree is an instant subvolume snapshot. When the batch passes, `landd` signs a receipt and pushes. When it fails, `landd` splits the batch, rejects the bad commit and requeues the rest.
 
 ## Quick start
 
@@ -117,8 +116,8 @@ The deploy worker builds the latest landed SHA and skips older ones. `land rollb
 <details>
 <summary><b>Security and verification</b></summary>
 
-- **Receipts.** `ssh-keygen -Y sign` with namespace `land-receipt-v1` signs each batch receipt. The receipt is stored in `refs/notes/land-receipts` and records the base, commit and tree SHAs.
-- **Push.** `git push --atomic --force-with-lease` updates trunk only when it still points at the verified base.
+- **Receipts.** Each receipt is an Ed25519 `SSHSIG` signature from `ssh-keygen -Y sign` with namespace `land-receipt-v1`. `land verify-receipt` checks it against the tree. The receipt is stored in `refs/notes/land-receipts` and records the base, commit and tree SHAs.
+- **Push.** `git push --atomic --force-with-lease` updates trunk only when it still points at the verified base. Trunk and receipt notes go in one atomic push.
 - **Code.** All crates set `unsafe_code = "forbid"`. Clippy denies `unwrap`, `expect` and `panic`. `cargo-deny` checks licenses and advisories.
 - **Models.** The TLA+ models `proofs/LandQueue.tla` and `proofs/DeployEngine.tla` check queue safety, cancel and ref cleanup, and deploy state transitions. Run `scripts/run-tlc-proofs.sh`.
 - **Simulation.** `sim.toml` runs 5 seeded `sim-check` scenarios (`lifecycle`, `coalesce`, `deploy`, `pipeline`, `pre-push-gate`). Each scenario has guard-off mutant patches that the run must catch.
