@@ -679,6 +679,19 @@ pub fn resolve_trace_id_from_env() -> Option<String> {
     )
 }
 
+/// True when a commit subject marks unfinished work (empty, `wip`, or a `fixup!`/`squash!`/`amend!`
+/// autosquash marker). Land keeps the subject on the branch, so such a commit must not be submitted.
+#[must_use]
+pub fn is_placeholder_subject(subject: &str) -> bool {
+    let s = subject.trim().to_ascii_lowercase();
+    let first = s.split([' ', ':', '(']).next().unwrap_or_default();
+    s.is_empty()
+        || first == "wip"
+        || ["fixup!", "squash!", "amend!"]
+            .iter()
+            .any(|marker| s.starts_with(marker))
+}
+
 /// Deterministically join unique non-empty trace IDs across a batch's submissions.
 pub fn join_trace_ids<'a>(ids: impl IntoIterator<Item = Option<&'a str>>) -> Option<String> {
     let mut unique: Vec<&str> = Vec::new();
@@ -693,5 +706,38 @@ pub fn join_trace_ids<'a>(ids: impl IntoIterator<Item = Option<&'a str>>) -> Opt
         None
     } else {
         Some(unique.join(","))
+    }
+}
+
+#[cfg(test)]
+mod placeholder_subject_tests {
+    use super::is_placeholder_subject;
+
+    #[test]
+    fn placeholder_subjects_are_refused_and_real_ones_pass() {
+        for refused in [
+            "wip",
+            "WIP",
+            " wip ",
+            "wip: store fix",
+            "WIP(store) half",
+            "fixup! fix(store): x",
+            "squash! a",
+            "amend! b",
+            "",
+        ] {
+            assert!(
+                is_placeholder_subject(refused),
+                "{refused:?} should be refused"
+            );
+        }
+        for allowed in [
+            "fix(store): wipe stale rows",
+            "wipe the cache",
+            "feat: add wip detector",
+            "docs: fixup! examples",
+        ] {
+            assert!(!is_placeholder_subject(allowed), "{allowed:?} should pass");
+        }
     }
 }

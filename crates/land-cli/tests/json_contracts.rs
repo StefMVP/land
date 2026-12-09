@@ -975,3 +975,50 @@ fn already_landed_change_is_rejected_as_no_changes_not_landed_empty() -> TestRes
     );
     Ok(())
 }
+
+#[test]
+fn submit_refuses_a_wip_subject_and_accepts_the_real_one() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let (_origin, wt) = setup_git_pair(tmp.path(), "wip-subject")?;
+    let wt_s = wt.to_string_lossy().into_owned();
+    let (rc_init, out_init, err_init) = run_land(
+        &[
+            "init",
+            "--repo",
+            &wt_s,
+            "--verify-cmd",
+            "true",
+            "--no-gate-init",
+        ],
+        &[],
+    )?;
+    assert_eq!(rc_init, 0, "init failed: {out_init}\n{err_init}");
+    run_git(&wt, &["add", ".gitignore"])?;
+    run_git(&wt, &["commit", "-m", "ignore .land"])?;
+    run_git(&wt, &["push", "origin", "main"])?;
+    std::fs::write(wt.join("b.txt"), "b\n")?;
+    run_git(&wt, &["add", "b.txt"])?;
+    run_git(&wt, &["commit", "-m", "wip"])?;
+
+    let sd_s = wt.join(".land").to_string_lossy().into_owned();
+    let submit = [
+        "--state-dir",
+        &sd_s,
+        "submit",
+        "--repo",
+        &wt_s,
+        "--ref",
+        "HEAD",
+    ];
+    let (rc, out, err) = run_land(&submit, &[])?;
+    assert_ne!(rc, 0, "wip subject was queued: {out}");
+    assert!(
+        format!("{out}{err}").contains("marks unfinished work"),
+        "missing fix hint: {out}\n{err}"
+    );
+
+    run_git(&wt, &["commit", "--amend", "-m", "feat: add b.txt"])?;
+    let (rc, out, err) = run_land(&submit, &[])?;
+    assert_eq!(rc, 0, "real subject refused: {out}\n{err}");
+    Ok(())
+}

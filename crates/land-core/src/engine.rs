@@ -9,7 +9,7 @@ use serde_json::json;
 
 use crate::domain::{
     BatchAssembly, BatchStatus, BisectMode, LandConfig, LandError, PipelineMode, PrePushGateMode,
-    Result, StepEvent, Submission, join_trace_ids, round3, tier_cap,
+    Result, StepEvent, Submission, is_placeholder_subject, join_trace_ids, round3, tier_cap,
 };
 use crate::ports::{
     ClockPort, GitPort, NoopPrePushGate, NotifierPort, PrePushGatePort, PrePushGateRequest,
@@ -286,6 +286,15 @@ where
                 "land applies only the submitted commit; these earlier commits are not on {branch} and would be dropped:\n  {list}\nSquash them into one commit (git reset --soft origin/{branch} && git commit), or land the earliest first (land submit --ref <sha> --wait), then rebase and submit the rest.",
                 branch = self.config.branch,
                 list = dropped.join("\n  "),
+            )));
+        }
+        if is_placeholder_subject(&title) {
+            let _ = self
+                .git
+                .prune_submission_ref(&self.config.mirror_path, &sub_ref);
+            return Err(LandError::InvalidArg(format!(
+                "commit subject {title:?} marks unfinished work, and land keeps the subject on {branch}. Write the real subject (git commit --amend -m \"type(scope): what changed\") and submit again.",
+                branch = self.config.branch,
             )));
         }
         if !opts.skip_precheck && !self.config.pre_submit_cmd.trim().is_empty() {
