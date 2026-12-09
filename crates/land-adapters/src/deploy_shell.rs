@@ -12,11 +12,12 @@ use serde_json::{Value, json};
 
 use crate::which_bin;
 
-fn run_with_timeout(
+pub(crate) fn run_with_timeout(
     cmd: &str,
     timeout: Duration,
     stdin_text: Option<&str>,
     trace_id: Option<&str>,
+    extra_env: &[(&str, &str)],
 ) -> Result<(i32, String, String, bool)> {
     // Use `timeout -k 5 <secs>` when available so the entire subprocess tree terminates cleanly with zero `unsafe`.
     let secs = timeout.as_secs().max(1).to_string();
@@ -31,6 +32,9 @@ fn run_with_timeout(
     };
     if let Some(tid) = trace_id.map(str::trim).filter(|s| !s.is_empty()) {
         command.env("FLEET_TRACE_ID", tid);
+    }
+    for (k, v) in extra_env {
+        command.env(k, v);
     }
     command
         .stdin(if stdin_text.is_some() {
@@ -96,7 +100,7 @@ impl BuilderPort for ShellBuilderAdapter {
             .cmd_template
             .replace("{sha}", commit_sha)
             .replace("{mirror}", &mirror.to_string_lossy());
-        let (rc, stdout, stderr, _) = run_with_timeout(&cmd, self.timeout, None, trace_id)?;
+        let (rc, stdout, stderr, _) = run_with_timeout(&cmd, self.timeout, None, trace_id, &[])?;
         let mut manifest: Option<Value> = None;
         for line in stdout.lines() {
             if let Some(rest) = line.strip_prefix("DEPLOY_MANIFEST=")
@@ -152,12 +156,13 @@ impl ReleaserPort for ShellReleaserAdapter {
         let cmd = self.cmd_template.replace("{sha}", commit_sha);
         let stdin_json = serde_json::to_string(manifest)?;
         let (rc, stdout, stderr, _) =
-            run_with_timeout(&cmd, self.timeout, Some(&stdin_json), trace_id)?;
+            run_with_timeout(&cmd, self.timeout, Some(&stdin_json), trace_id, &[])?;
         let mut proof = json!({});
         for line in stdout.lines() {
             if let Some(rest) = line
                 .strip_prefix("STAGING_RELEASE=")
                 .or_else(|| line.strip_prefix("PRODUCTION_RELEASE="))
+                .or_else(|| line.strip_prefix("DEPLOY_PROOF="))
                 && let Ok(parsed) = serde_json::from_str::<Value>(rest)
             {
                 proof = parsed;

@@ -14,14 +14,16 @@ use std::sync::{Arc, Mutex};
 use clap::{Parser, ValueEnum};
 use land_core::deploy::DeployEngine;
 use land_core::domain::{
-    AssemblyReject, BatchAssembly, DeployEvent, DeployStatus, LandConfig, PrePushGateMode,
-    PriorityTier, Result, StepEvent, Submission, SubmissionStatus, VerifyAdapterKind,
+    AssemblyReject, BatchAssembly, DeployEvent, DeployStatus, GateDecision, GatePhase, LandConfig,
+    PrePushGateMode, PriorityTier, ProofPublishOutcome, Result, StepEvent, Submission,
+    SubmissionStatus, VerifyAdapterKind,
 };
 use land_core::engine::LandEngine;
 use land_core::ports::{
-    BuildResult, BuilderPort, ClockPort, DeliveryOutcome, GitPort, NotificationResult,
-    NotifierPort, PrePushGatePort, PrePushGateRequest, PrePushGateResult, PreSubmitPort,
-    PreSubmitResult, PushOutcome, ReceiptSignerPort, ReleaseResult, ReleaserPort, VerifierPort,
+    BuildResult, BuilderPort, ClockPort, DeliveryOutcome, DeployGatePort, DeployLockGuard,
+    DeployLockPort, GateContext, GitPort, LockAcquireOutcome, NotificationResult, NotifierPort,
+    PrePushGatePort, PrePushGateRequest, PrePushGateResult, PreSubmitPort, PreSubmitResult,
+    ProofPublisherPort, PushOutcome, ReceiptSignerPort, ReleaseResult, ReleaserPort, VerifierPort,
     VerifyRequest, VerifyResult,
 };
 use land_core::store::EnqueueParams;
@@ -395,6 +397,7 @@ fn make_cfg(dir: &Path, coalesce: f64) -> LandConfig {
         pre_push_gate: PrePushGateMode::Disabled,
         allow_verify_bypass_gate: false,
         deploy: None,
+        environments: BTreeMap::new(),
     }
 }
 
@@ -761,6 +764,84 @@ impl ReleaserPort for SimReleaser {
     }
 }
 
+#[derive(Debug)]
+struct SimLockGuard;
+impl DeployLockGuard for SimLockGuard {}
+
+#[derive(Debug, Default)]
+struct SimDeployLock {
+    busy_env: Mutex<Option<String>>,
+}
+impl DeployLockPort for SimDeployLock {
+    fn acquire(
+        &self,
+        env: &str,
+        _commit_sha: &str,
+        _wait_seconds: u64,
+    ) -> Result<LockAcquireOutcome> {
+        let busy = self
+            .busy_env
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .is_some_and(|b| b == env);
+        if busy {
+            Ok(LockAcquireOutcome::Busy {
+                holder: format!("pid=4242 env={env} sha=other"),
+                waited_seconds: 1.0,
+            })
+        } else {
+            Ok(LockAcquireOutcome::Acquired(Box::new(SimLockGuard)))
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct SimDeployGate {
+    blocked_pre_env: Mutex<Option<String>>,
+}
+impl DeployGatePort for SimDeployGate {
+    fn evaluate(&self, ctx: &GateContext<'_>) -> Result<GateDecision> {
+        if ctx.phase == GatePhase::PreRelease {
+            let blocked = self
+                .blocked_pre_env
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .is_some_and(|b| b == ctx.env);
+            if blocked {
+                return Ok(GateDecision::Block {
+                    gate: "store-hours".to_owned(),
+                    reason: "store open".to_owned(),
+                });
+            }
+        }
+        Ok(GateDecision::Pass)
+    }
+}
+
+#[derive(Debug, Default)]
+struct SimProofPublisher {
+    published: Mutex<Vec<(String, String)>>,
+}
+impl ProofPublisherPort for SimProofPublisher {
+    fn publish(
+        &self,
+        env: &str,
+        commit_sha: &str,
+        _proof: &Value,
+        _trace_id: Option<&str>,
+    ) -> ProofPublishOutcome {
+        if let Ok(mut list) = self.published.lock() {
+            list.push((env.to_owned(), commit_sha.to_owned()));
+        }
+        ProofPublishOutcome::Published {
+            target: format!("{env}:{commit_sha}"),
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
 fn run_deploy(seed: u64) -> u8 {
     let Ok(tmp) = tempfile::tempdir() else {
         return 2;
@@ -768,7 +849,15 @@ fn run_deploy(seed: u64) -> u8 {
     let clock = SimClock::new(3000.0);
     let git = SimGit::new(BTreeSet::new());
     let cfg = make_cfg(tmp.path(), 0.0);
+    let lock = Arc::new(SimDeployLock::default());
+    let gate = Arc::new(SimDeployGate::default());
+    let publisher = Arc::new(SimProofPublisher::default());
     let Ok(eng) = DeployEngine::new(cfg, &git, SimBuilder, Some(SimReleaser), SimSigner, &clock)
+        .map(|e| {
+            e.with_lock(Arc::clone(&lock) as Arc<dyn DeployLockPort>, 1)
+                .with_gate(Arc::clone(&gate) as Arc<dyn DeployGatePort>)
+                .with_proof_publisher(Arc::clone(&publisher) as Arc<dyn ProofPublisherPort>)
+        })
     else {
         return 2;
     };
@@ -791,9 +880,46 @@ fn run_deploy(seed: u64) -> u8 {
         );
     }
 
-    // Deploy SHA-1 then SHA-2, then verify zero-build rollback restores SHA-1's manifest.
     let sha1 = format!("v1-{seed}");
     let sha2 = format!("v2-{seed}");
+
+    // Lock busy must return LockBusy without burning failure budget.
+    if let Ok(mut b) = lock.busy_env.lock() {
+        *b = Some("staging".to_owned());
+    }
+    let Ok(Some(DeployEvent::LockBusy { .. })) = eng.step("staging", Some(&sha1), 3, 0, |_| {})
+    else {
+        return fail_invariant("deploy_lock_busy", "expected LockBusy while lock held");
+    };
+    if eng.db.failure_count_for_sha(&sha1, "staging").unwrap_or(99) != 0 {
+        return fail_invariant(
+            "lock_busy_does_not_burn_failures",
+            "LockBusy incremented failure count",
+        );
+    }
+    if let Ok(mut b) = lock.busy_env.lock() {
+        *b = None;
+    }
+
+    // Pre-release gate block records DeployStatus::Blocked and does not burn failure budget.
+    if let Ok(mut g) = gate.blocked_pre_env.lock() {
+        *g = Some("staging".to_owned());
+    }
+    let Ok(Some(DeployEvent::GateBlocked { .. })) = eng.step("staging", Some(&sha1), 3, 0, |_| {})
+    else {
+        return fail_invariant("deploy_gate_blocked", "expected GateBlocked");
+    };
+    if eng.db.failure_count_for_sha(&sha1, "staging").unwrap_or(99) != 0 {
+        return fail_invariant(
+            "gate_blocked_does_not_burn_failures",
+            "GateBlocked incremented failure count",
+        );
+    }
+    if let Ok(mut g) = gate.blocked_pre_env.lock() {
+        *g = None;
+    }
+
+    // Deploy SHA-1 then SHA-2 to staging, promote SHA-2 to production (0s build), then rollback staging to SHA-1.
     let Ok(Some(DeployEvent::Succeeded { .. })) = eng.step("staging", Some(&sha1), 3, 0, |_| {})
     else {
         return fail_invariant("deploy_v1_succeeded", "v1 failed");
@@ -803,6 +929,33 @@ fn run_deploy(seed: u64) -> u8 {
     else {
         return fail_invariant("deploy_v2_succeeded", "v2 failed");
     };
+    clock.advance(1.0);
+    match eng.promote(&sha2, "staging", "production") {
+        Ok(DeployEvent::Promoted {
+            commit_sha,
+            env,
+            build_seconds,
+            manifest,
+            ..
+        }) => {
+            if commit_sha != sha2
+                || env != "production"
+                || build_seconds != 0.0
+                || manifest.get("sha").and_then(Value::as_str) != Some(sha2.as_str())
+            {
+                return fail_invariant(
+                    "promote_reuses_manifest_zero_build",
+                    "promoted event mismatch",
+                );
+            }
+        }
+        other => {
+            return fail_invariant(
+                "promote_reuses_manifest_zero_build",
+                &format!("unexpected promote outcome: {other:?}"),
+            );
+        }
+    }
     clock.advance(1.0);
     match eng.rollback("staging", None) {
         Ok(DeployEvent::RolledBack {
@@ -832,6 +985,13 @@ fn run_deploy(seed: u64) -> u8 {
     };
     if latest.status != DeployStatus::Succeeded || latest.commit_sha != sha1 {
         return fail_invariant("latest_deploy_matches_rollback", "latest deploy mismatch");
+    }
+    let published_count = publisher.published.lock().map_or(0, |p| p.len());
+    if published_count != 4 {
+        return fail_invariant(
+            "proof_publisher_invoked_on_each_release",
+            &format!("expected 4 published proofs, got {published_count}"),
+        );
     }
 
     emit(&json!({"event": "pass", "scenario": "deploy", "seed": seed}));

@@ -498,6 +498,10 @@ fn init_or_repair_land_inner(opts: &InitOptions, fleet_available: bool) -> Resul
             .as_ref()
             .is_some_and(|c| c.allow_verify_bypass_gate),
         deploy: existing.as_ref().and_then(|c| c.deploy.clone()),
+        environments: existing
+            .as_ref()
+            .map(|c| c.environments.clone())
+            .unwrap_or_default(),
     };
 
     if existing.as_ref() != Some(&desired) {

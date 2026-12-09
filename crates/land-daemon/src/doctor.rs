@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 
 use land_adapters::lock::RepoLock;
 use land_adapters::which_bin;
-use land_core::domain::{LandConfig, Result, SubmissionStatus, resolve_trace_id_from_env};
+use land_core::domain::{
+    BuilderSpec, LandConfig, ReleaserSpec, Result, SubmissionStatus, resolve_trace_id_from_env,
+};
 use land_core::ports::GitPort;
 use land_core::registry::{RepoEntry, RepoRegistry, load_config};
 use land_core::store::QueueDb;
@@ -142,12 +144,20 @@ pub fn collect_doctor(registry_path: &Path, socket_path: &Path) -> Result<Doctor
 
 fn scan_fleet_route_scripts(cfg: &LandConfig, state_dir: &Path) -> Vec<String> {
     let mut findings = Vec::new();
-    let mut fields: Vec<(&str, &str)> = vec![
-        ("verify_cmd", &cfg.verify_cmd),
-        ("pre_submit_cmd", &cfg.pre_submit_cmd),
+    let mut fields: Vec<(String, &str)> = vec![
+        ("verify_cmd".to_owned(), &cfg.verify_cmd),
+        ("pre_submit_cmd".to_owned(), &cfg.pre_submit_cmd),
     ];
     if let Some(deploy) = &cfg.deploy {
-        fields.push(("deploy.build_cmd", &deploy.build_cmd));
+        fields.push(("deploy.build_cmd".to_owned(), &deploy.build_cmd));
+    }
+    for (env_name, env_cfg) in &cfg.environments {
+        if let BuilderSpec::Shell { cmd, .. } = &env_cfg.builder {
+            fields.push((format!("environments.{env_name}.builder.cmd"), cmd));
+        }
+        if let ReleaserSpec::Shell { cmd, .. } = &env_cfg.releaser {
+            fields.push((format!("environments.{env_name}.releaser.cmd"), cmd));
+        }
     }
     for (field, cmd) in fields {
         for script_path in lint::extract_land_script_paths(cmd, state_dir) {
@@ -158,7 +168,7 @@ fn scan_fleet_route_scripts(cfg: &LandConfig, state_dir: &Path) -> Vec<String> {
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or("script");
-            if let Some(finding) = lint::stale_fleet_route_parser(field, script_name, &content) {
+            if let Some(finding) = lint::stale_fleet_route_parser(&field, script_name, &content) {
                 findings.push(finding);
             }
         }
@@ -470,6 +480,7 @@ mod tests {
                 max_failures: 3,
                 build_timeout: 600.0,
             }),
+            environments: BTreeMap::new(),
         };
         std::fs::write(
             state_dir.join("config.json"),

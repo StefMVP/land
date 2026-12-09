@@ -141,6 +141,7 @@ pub enum DeployStatus {
     Running,
     Succeeded,
     ShadowBuilt,
+    Blocked,
     BuildFailed,
     ReleaseFailed,
     Interrupted,
@@ -152,6 +153,7 @@ impl DeployStatus {
             Self::Running => "running",
             Self::Succeeded => "succeeded",
             Self::ShadowBuilt => "shadow_built",
+            Self::Blocked => "blocked",
             Self::BuildFailed => "build_failed",
             Self::ReleaseFailed => "release_failed",
             Self::Interrupted => "interrupted",
@@ -161,7 +163,7 @@ impl DeployStatus {
     pub const fn is_failure(self) -> bool {
         match self {
             Self::BuildFailed | Self::ReleaseFailed | Self::Interrupted => true,
-            Self::Running | Self::Succeeded | Self::ShadowBuilt => false,
+            Self::Running | Self::Succeeded | Self::ShadowBuilt | Self::Blocked => false,
         }
     }
 }
@@ -180,6 +182,7 @@ impl FromStr for DeployStatus {
             "running" => Ok(Self::Running),
             "succeeded" => Ok(Self::Succeeded),
             "shadow_built" => Ok(Self::ShadowBuilt),
+            "blocked" => Ok(Self::Blocked),
             "build_failed" => Ok(Self::BuildFailed),
             "release_failed" => Ok(Self::ReleaseFailed),
             "interrupted" => Ok(Self::Interrupted),
@@ -311,8 +314,272 @@ pub struct DeployConfig {
     pub build_timeout: f64,
 }
 
+/// Systemd unit scope for [`ReleaserSpec::SystemdBinary`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SystemdScope {
+    #[default]
+    User,
+    System,
+}
+
+/// SSH transport for [`ReleaserSpec::SshManifest`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SshTransport {
+    #[default]
+    Ssh,
+    TailscaleSsh,
+}
+
+/// Phase at which a deploy gate is evaluated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GatePhase {
+    PreRelease,
+    PostRelease,
+}
+
+impl GatePhase {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PreRelease => "pre_release",
+            Self::PostRelease => "post_release",
+        }
+    }
+}
+
+/// Explicit closed decision returned by a deploy gate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "decision", rename_all = "snake_case")]
+pub enum GateDecision {
+    Pass,
+    Block { gate: String, reason: String },
+    NeedsApproval { gate: String, reason: String },
+}
+
+/// Explicit outcome of publishing an external deploy proof (e.g. GitHub commit status).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum ProofPublishOutcome {
+    Skipped,
+    Published { target: String },
+    Failed { detail: String },
+}
+
+/// Tagged builder configuration for a deploy environment.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BuilderSpec {
+    /// Run a shell command template (`{sha}`, `{mirror}`) printing `DEPLOY_MANIFEST=<json>`.
+    Shell {
+        cmd: String,
+        #[serde(default = "default_build_timeout")]
+        timeout_seconds: f64,
+    },
+    /// Build a Rust release binary from an isolated commit checkout, hash it with SHA256,
+    /// stash an immutable artifact copy for zero-build rollback/promote, and run optional preflight.
+    CargoRelease {
+        binary: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        package: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        features: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preflight_cmd: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_dir: Option<PathBuf>,
+        #[serde(default = "default_build_timeout")]
+        timeout_seconds: f64,
+    },
+    /// No build step (for promote-only environments reusing an upstream manifest).
+    None,
+}
+
+/// Tagged releaser configuration for a deploy environment.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ReleaserSpec {
+    /// Shadow build only (no release step).
+    Shadow,
+    /// Shell command template (`{sha}`) accepting manifest JSON on stdin and printing proof JSON.
+    Shell {
+        cmd: String,
+        #[serde(default = "default_release_timeout")]
+        timeout_seconds: f64,
+    },
+    /// Atomic binary install (`.new` -> bin with `.prev` backup) across local/SSH hosts,
+    /// optional systemd restart + exe-SHA256 / `NRestarts` health hold, and automatic rollback.
+    SystemdBinary {
+        binary_name: String,
+        #[serde(default = "default_install_dir")]
+        install_dir: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        symlinks: Vec<String>,
+        hosts: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        service: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        service_host: Option<String>,
+        #[serde(default)]
+        service_scope: SystemdScope,
+        #[serde(default = "default_health_seconds")]
+        health_seconds: u64,
+        #[serde(default = "default_release_timeout")]
+        timeout_seconds: f64,
+    },
+    /// Pipe manifest JSON (optionally filtered to `image_keys`) over `ssh` or `tailscale ssh`
+    /// and verify structured release proof JSON.
+    SshManifest {
+        #[serde(default)]
+        transport: SshTransport,
+        target: String,
+        command: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        image_keys: Vec<String>,
+        #[serde(default = "default_ssh_attempts")]
+        max_attempts: u32,
+        #[serde(default = "default_ssh_retry_sleep")]
+        retry_sleep_seconds: f64,
+        #[serde(default = "default_ssh_timeout")]
+        timeout_seconds: f64,
+    },
+}
+
+/// Per-environment mutual exclusion lock configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DeployLockSpec {
+    /// No deploy lock.
+    None,
+    /// Exclusive OS file lock (`flock`) with holder PID/SHA metadata and bounded wait.
+    File {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<PathBuf>,
+        #[serde(default = "default_lock_wait_seconds")]
+        wait_seconds: u64,
+    },
+}
+
+impl Default for DeployLockSpec {
+    fn default() -> Self {
+        Self::File {
+            path: None,
+            wait_seconds: default_lock_wait_seconds(),
+        }
+    }
+}
+
+/// Composable pre-release / post-release gate specification.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum GateSpec {
+    /// Shell command gate (`{sha}`, `{env}`). Exit 0 = `Pass`, exit 75 = `NeedsApproval`, else `Block`.
+    Command {
+        name: String,
+        #[serde(default = "default_pre_release_phase")]
+        phase: GatePhase,
+        cmd: String,
+        #[serde(default = "default_gate_timeout")]
+        timeout_seconds: f64,
+    },
+    /// HTTP(S) probe gate expecting `expected_status`.
+    HttpProbe {
+        name: String,
+        #[serde(default = "default_post_release_phase")]
+        phase: GatePhase,
+        url: String,
+        #[serde(default = "default_http_status")]
+        expected_status: u16,
+        #[serde(default = "default_gate_timeout")]
+        timeout_seconds: f64,
+    },
+}
+
+/// Optional external proof publisher called after a verified release succeeds.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ProofPublisherSpec {
+    #[default]
+    None,
+    /// Post a GitHub commit status via `gh api repos/<repo>/statuses/<sha>`.
+    GithubCommitStatus {
+        repo: String,
+        context: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_url: Option<String>,
+    },
+}
+
+/// Declarative configuration for one named deploy environment in `.land/config.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeployEnvConfig {
+    /// When `true`, `landd` auto-deploys newly landed commits to this environment.
+    #[serde(default = "default_true_bool")]
+    pub auto: bool,
+    /// Optional upstream environment to promote verified immutable manifests from with 0s build time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub promote_from: Option<String>,
+    #[serde(default = "default_builder_none")]
+    pub builder: BuilderSpec,
+    #[serde(default = "default_releaser_shadow")]
+    pub releaser: ReleaserSpec,
+    #[serde(default)]
+    pub lock: DeployLockSpec,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gates: Vec<GateSpec>,
+    #[serde(default)]
+    pub proof_publisher: ProofPublisherSpec,
+    #[serde(default = "default_deploy_poll")]
+    pub poll_seconds: f64,
+    #[serde(default)]
+    pub coalesce_seconds: f64,
+    #[serde(default = "default_max_failures")]
+    pub max_failures: u32,
+}
+
+impl DeployEnvConfig {
+    /// Convert a legacy single-environment [`DeployConfig`] into an explicit [`DeployEnvConfig`].
+    pub fn from_legacy(cfg: &DeployConfig) -> Self {
+        let releaser = if cfg.release_cmd.trim().is_empty() {
+            ReleaserSpec::Shadow
+        } else {
+            ReleaserSpec::Shell {
+                cmd: cfg.release_cmd.clone(),
+                timeout_seconds: default_release_timeout(),
+            }
+        };
+        Self {
+            auto: true,
+            promote_from: None,
+            builder: BuilderSpec::Shell {
+                cmd: cfg.build_cmd.clone(),
+                timeout_seconds: cfg.build_timeout,
+            },
+            releaser,
+            lock: DeployLockSpec::default(),
+            gates: Vec::new(),
+            proof_publisher: ProofPublisherSpec::None,
+            poll_seconds: cfg.poll_seconds,
+            coalesce_seconds: cfg.coalesce_seconds,
+            max_failures: cfg.max_failures,
+        }
+    }
+}
+
 fn default_env() -> String {
     "staging".to_owned()
+}
+const fn default_true_bool() -> bool {
+    true
+}
+const fn default_builder_none() -> BuilderSpec {
+    BuilderSpec::None
+}
+const fn default_releaser_shadow() -> ReleaserSpec {
+    ReleaserSpec::Shadow
 }
 const fn default_deploy_poll() -> f64 {
     5.0
@@ -322,6 +589,39 @@ const fn default_max_failures() -> u32 {
 }
 const fn default_build_timeout() -> f64 {
     1800.0
+}
+const fn default_release_timeout() -> f64 {
+    600.0
+}
+fn default_install_dir() -> String {
+    "$HOME/.local/bin".to_owned()
+}
+const fn default_health_seconds() -> u64 {
+    15
+}
+const fn default_ssh_attempts() -> u32 {
+    2
+}
+const fn default_ssh_retry_sleep() -> f64 {
+    5.0
+}
+const fn default_ssh_timeout() -> f64 {
+    300.0
+}
+const fn default_lock_wait_seconds() -> u64 {
+    360
+}
+const fn default_pre_release_phase() -> GatePhase {
+    GatePhase::PreRelease
+}
+const fn default_post_release_phase() -> GatePhase {
+    GatePhase::PostRelease
+}
+const fn default_gate_timeout() -> f64 {
+    30.0
+}
+const fn default_http_status() -> u16 {
+    200
 }
 const fn default_max_batch() -> usize {
     6
@@ -374,9 +674,33 @@ pub struct LandConfig {
     pub allow_verify_bypass_gate: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deploy: Option<DeployConfig>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub environments: BTreeMap<String, DeployEnvConfig>,
 }
 
 impl LandConfig {
+    /// Resolve all configured deploy environments (explicit `environments` map plus legacy `deploy`
+    /// fallback when its `env` name is not overridden in `environments`).
+    pub fn effective_environments(&self) -> BTreeMap<String, DeployEnvConfig> {
+        let mut envs = self.environments.clone();
+        if let Some(legacy) = &self.deploy {
+            envs.entry(legacy.env.clone())
+                .or_insert_with(|| DeployEnvConfig::from_legacy(legacy));
+        }
+        envs
+    }
+
+    /// Resolve one named deploy environment from `environments` or the legacy `deploy` block.
+    pub fn resolve_environment(&self, env: &str) -> Option<DeployEnvConfig> {
+        if let Some(cfg) = self.environments.get(env) {
+            return Some(cfg.clone());
+        }
+        self.deploy
+            .as_ref()
+            .filter(|d| d.env == env)
+            .map(DeployEnvConfig::from_legacy)
+    }
+
     /// Explicit verification worktree mode derived from the backward-compatible config key.
     pub const fn worktree_mode(&self) -> WorktreeMode {
         if self.no_ephemeral_worktree {
@@ -592,6 +916,28 @@ pub enum StepEvent {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum DeployEvent {
+    LockBusy {
+        commit_sha: String,
+        env: String,
+        holder: String,
+        waited_seconds: f64,
+    },
+    GateBlocked {
+        deploy_id: i64,
+        commit_sha: String,
+        env: String,
+        phase: GatePhase,
+        gate: String,
+        reason: String,
+    },
+    ApprovalRequired {
+        deploy_id: i64,
+        commit_sha: String,
+        env: String,
+        phase: GatePhase,
+        gate: String,
+        reason: String,
+    },
     BuildFailed {
         deploy_id: i64,
         commit_sha: String,

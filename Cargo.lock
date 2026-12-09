@@ -309,7 +309,9 @@ dependencies = [
  "fs2",
  "land-core",
  "land-git",
+ "serde",
  "serde_json",
+ "sha2",
  "tempfile",
 ]
 

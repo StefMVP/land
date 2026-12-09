@@ -173,6 +173,7 @@ mod tests {
             DeployStatus::Running,
             DeployStatus::Succeeded,
             DeployStatus::ShadowBuilt,
+            DeployStatus::Blocked,
             DeployStatus::BuildFailed,
             DeployStatus::ReleaseFailed,
             DeployStatus::Interrupted,

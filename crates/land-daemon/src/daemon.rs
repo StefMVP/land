@@ -6,14 +6,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use land_adapters::deploy_shell::{ShellBuilderAdapter, ShellReleaserAdapter};
+use land_adapters::deploy_factory::build_deploy_engine;
 use land_adapters::lock::RepoLock;
 use land_adapters::notifier::CompositeNotifier;
 use land_adapters::pre_push_gate::RepoGuardAdapter;
 use land_adapters::signer::SshKeygenSigner;
 use land_adapters::verifier::{AdaptiveVerifier, ShellPreSubmitAdapter};
-use land_core::deploy::DeployEngine;
-use land_core::domain::{DeployConfig, LandConfig, StepEvent};
+use land_core::domain::{DeployEnvConfig, DeployEvent, LandConfig, StepEvent};
 use land_core::engine::LandEngine;
 use land_core::ports::{ClockPort, SystemClock};
 use land_core::registry::{RepoEntry, RepoRegistry, load_config};
@@ -89,9 +88,7 @@ impl LandDaemon {
                 continue;
             }
             let deploy_enabled = load_config(&state_dir)
-                .ok()
-                .and_then(|c| c.deploy)
-                .is_some();
+                .is_ok_and(|c| c.effective_environments().values().any(|e| e.auto));
             let wake = Arc::new(Notify::new());
             let (stop_tx, stop_rx) = watch::channel(false);
             let actor_entry = entry.clone();
@@ -258,43 +255,51 @@ async fn run_repo_actor(entry: RepoEntry, wake: Arc<Notify>, mut stop_rx: watch:
 
     // Startup crash recovery (batches + deploys).
     let state_dir_init = entry.state_dir.clone();
-    let init_cfg = tokio::task::spawn_blocking(move || -> Result<Option<DeployConfig>> {
-        let cfg = load_config(&state_dir_init)?;
-        let deploy_cfg = cfg.deploy.clone();
-        let verifier = AdaptiveVerifier::new(cfg.verify_adapter);
-        let engine = LandEngine::new(
-            cfg,
-            CliGitAdapter,
-            verifier,
-            ShellPreSubmitAdapter,
-            SshKeygenSigner,
-            CompositeNotifier,
-            SystemClock,
-        )?;
-        let tripped = engine.recover_in_flight()?;
-        if !tripped.is_empty() {
-            info!(
-                tripped = tripped.len(),
-                "circuit breaker tripped on startup recovery"
-            );
-        }
-        let recovered_deploys = engine.db.recover_in_flight_deploys(engine.clock.now())?;
-        if recovered_deploys > 0 {
-            info!(recovered_deploys, "marked interrupted deploys on startup");
-        }
-        Ok(deploy_cfg)
-    })
-    .await;
+    let init_cfg =
+        tokio::task::spawn_blocking(move || -> Result<Vec<(String, DeployEnvConfig)>> {
+            let cfg = load_config(&state_dir_init)?;
+            let auto_envs: Vec<(String, DeployEnvConfig)> = cfg
+                .effective_environments()
+                .into_iter()
+                .filter(|(_, e)| e.auto)
+                .collect();
+            let verifier = AdaptiveVerifier::new(cfg.verify_adapter);
+            let engine = LandEngine::new(
+                cfg,
+                CliGitAdapter,
+                verifier,
+                ShellPreSubmitAdapter,
+                SshKeygenSigner,
+                CompositeNotifier,
+                SystemClock,
+            )?;
+            let tripped = engine.recover_in_flight()?;
+            if !tripped.is_empty() {
+                info!(
+                    tripped = tripped.len(),
+                    "circuit breaker tripped on startup recovery"
+                );
+            }
+            let recovered_deploys = engine.db.recover_in_flight_deploys(engine.clock.now())?;
+            if recovered_deploys > 0 {
+                info!(recovered_deploys, "marked interrupted deploys on startup");
+            }
+            Ok(auto_envs)
+        })
+        .await;
 
-    let deploy_notify = Arc::new(Notify::new());
-    let deploy_stop = stop_rx.clone();
-    if let Ok(Ok(Some(deploy_cfg))) = init_cfg {
-        let d_state = entry.state_dir.clone();
-        let d_name = entry.name.clone();
-        let d_notify = Arc::clone(&deploy_notify);
-        tokio::spawn(async move {
-            run_deploy_actor(d_name, d_state, deploy_cfg, d_notify, deploy_stop).await;
-        });
+    let mut deploy_notifies: Vec<Arc<Notify>> = Vec::new();
+    if let Ok(Ok(auto_envs)) = init_cfg {
+        for (env_name, env_cfg) in auto_envs {
+            let d_state = entry.state_dir.clone();
+            let d_name = entry.name.clone();
+            let d_notify = Arc::new(Notify::new());
+            deploy_notifies.push(Arc::clone(&d_notify));
+            let d_stop = stop_rx.clone();
+            tokio::spawn(async move {
+                run_deploy_actor(d_name, d_state, env_name, env_cfg, d_notify, d_stop).await;
+            });
+        }
     }
 
     info!(repo = %entry.name, state_dir = %entry.state_dir.display(), "repo actor active");
@@ -337,7 +342,9 @@ async fn run_repo_actor(entry: RepoEntry, wake: Arc<Notify>, mut stop_rx: watch:
                         | StepEvent::ParallelBisected { .. }
                 );
                 if landed {
-                    deploy_notify.notify_one();
+                    for notify in &deploy_notifies {
+                        notify.notify_one();
+                    }
                 }
                 if let Ok(line) = serde_json::to_string(&ev) {
                     info!(repo = %entry.name, event = %line, "land step");
@@ -368,46 +375,81 @@ async fn run_repo_actor(entry: RepoEntry, wake: Arc<Notify>, mut stop_rx: watch:
     drop(lock);
 }
 
+#[allow(clippy::too_many_lines)]
 async fn run_deploy_actor(
     repo_name: String,
     state_dir: PathBuf,
-    deploy_cfg: DeployConfig,
+    env_name: String,
+    initial_cfg: DeployEnvConfig,
     notify: Arc<Notify>,
     mut stop_rx: watch::Receiver<bool>,
 ) {
-    let poll = Duration::from_secs_f64(deploy_cfg.poll_seconds.max(1.0));
     let mut consecutive_failures = 0u32;
 
     loop {
         if *stop_rx.borrow() {
             break;
         }
-        if deploy_cfg.coalesce_seconds > 0.0 {
-            wait_deploy_coalesce(&state_dir, &deploy_cfg, &notify, &mut stop_rx).await;
+        let active_cfg = load_config(&state_dir)
+            .ok()
+            .and_then(|c| c.resolve_environment(&env_name))
+            .unwrap_or_else(|| initial_cfg.clone());
+        let poll = Duration::from_secs_f64(active_cfg.poll_seconds.max(1.0));
+        if !active_cfg.auto {
+            tokio::select! {
+                _ = stop_rx.changed() => break,
+                () = notify.notified() => {}
+                () = tokio::time::sleep(poll) => {}
+            }
+            continue;
+        }
+
+        if active_cfg.coalesce_seconds > 0.0 && active_cfg.promote_from.is_none() {
+            wait_deploy_coalesce(
+                &state_dir,
+                &env_name,
+                active_cfg.coalesce_seconds,
+                &notify,
+                &mut stop_rx,
+            )
+            .await;
             if *stop_rx.borrow() {
                 break;
             }
         }
 
         let sd = state_dir.clone();
-        let cfg_clone = deploy_cfg.clone();
+        let env_for_tick = env_name.clone();
+        let cfg_clone = active_cfg.clone();
         let step_res = tokio::task::spawn_blocking(move || {
             let land_cfg = load_config(&sd)?;
-            let builder = ShellBuilderAdapter::new(cfg_clone.build_cmd, cfg_clone.build_timeout);
-            let releaser = if cfg_clone.release_cmd.trim().is_empty() {
-                None
-            } else {
-                Some(ShellReleaserAdapter::new(cfg_clone.release_cmd, 600.0))
-            };
-            let engine = DeployEngine::new(
-                land_cfg,
-                CliGitAdapter,
-                builder,
-                releaser,
-                SshKeygenSigner,
-                SystemClock,
-            )?;
-            let ev = engine.step(&cfg_clone.env, None, cfg_clone.max_failures, 1, |s| {
+            let engine = build_deploy_engine(land_cfg, &sd, &cfg_clone)?;
+            if let Some(from_env) = &cfg_clone.promote_from {
+                let Some(upstream) = engine.db.latest_deploy(from_env)? else {
+                    return Ok::<_, land_core::domain::LandError>(None);
+                };
+                if upstream.status != land_core::domain::DeployStatus::Succeeded {
+                    return Ok(None);
+                }
+                if engine
+                    .db
+                    .latest_deploy(&env_for_tick)?
+                    .is_some_and(|d| d.commit_sha == upstream.commit_sha)
+                {
+                    return Ok(None);
+                }
+                if cfg_clone.max_failures > 0
+                    && engine
+                        .db
+                        .failure_count_for_sha(&upstream.commit_sha, &env_for_tick)?
+                        >= cfg_clone.max_failures
+                {
+                    return Ok(None);
+                }
+                let ev = engine.promote(&upstream.commit_sha, from_env, &env_for_tick)?;
+                return Ok(Some(ev));
+            }
+            let ev = engine.step(&env_for_tick, None, cfg_clone.max_failures, 1, |s| {
                 std::thread::sleep(Duration::from_secs_f64(s));
             })?;
             Ok::<_, land_core::domain::LandError>(ev)
@@ -416,7 +458,7 @@ async fn run_deploy_actor(
 
         let sleep_dur = match step_res {
             Ok(Ok(Some(ev))) => {
-                if let land_core::domain::DeployEvent::BuildFailed {
+                if let DeployEvent::BuildFailed {
                     deploy_id,
                     ref commit_sha,
                     ref env,
@@ -432,23 +474,30 @@ async fn run_deploy_actor(
                         "deploy circuit-breaker tripped on deterministic env/config error; suppressing retries for this SHA"
                     );
                 }
-                let is_fail = matches!(
-                    ev,
-                    land_core::domain::DeployEvent::BuildFailed { .. }
-                        | land_core::domain::DeployEvent::ReleaseFailed { .. }
-                );
                 if let Ok(line) = serde_json::to_string(&ev) {
-                    info!(repo = %repo_name, event = %line, "deploy step");
+                    info!(repo = %repo_name, env = %env_name, event = %line, "deploy step");
                 }
-                if is_fail {
-                    consecutive_failures = consecutive_failures.saturating_add(1);
-                    let exp = consecutive_failures.saturating_sub(1).min(5);
-                    let backoff =
-                        (deploy_cfg.poll_seconds.max(30.0) * f64::from(1u32 << exp)).min(600.0);
-                    Duration::from_secs_f64(backoff)
-                } else {
-                    consecutive_failures = 0;
-                    poll
+                match ev {
+                    DeployEvent::BuildFailed { .. } | DeployEvent::ReleaseFailed { .. } => {
+                        consecutive_failures = consecutive_failures.saturating_add(1);
+                        let exp = consecutive_failures.saturating_sub(1).min(5);
+                        let backoff =
+                            (active_cfg.poll_seconds.max(30.0) * f64::from(1u32 << exp)).min(600.0);
+                        Duration::from_secs_f64(backoff)
+                    }
+                    DeployEvent::LockBusy { .. }
+                    | DeployEvent::GateBlocked { .. }
+                    | DeployEvent::ApprovalRequired { .. } => {
+                        // Back off cleanly without burning failure budget.
+                        Duration::from_secs_f64(active_cfg.poll_seconds.clamp(30.0, 120.0))
+                    }
+                    DeployEvent::ShadowBuilt { .. }
+                    | DeployEvent::Succeeded { .. }
+                    | DeployEvent::Promoted { .. }
+                    | DeployEvent::RolledBack { .. } => {
+                        consecutive_failures = 0;
+                        poll
+                    }
                 }
             }
             Ok(Ok(None)) => {
@@ -456,11 +505,11 @@ async fn run_deploy_actor(
                 poll
             }
             Ok(Err(err)) => {
-                error!(repo = %repo_name, error = %err, "deploy actor error");
+                error!(repo = %repo_name, env = %env_name, error = %err, "deploy actor error");
                 poll
             }
             Err(err) => {
-                error!(repo = %repo_name, error = %err, "deploy actor join error");
+                error!(repo = %repo_name, env = %env_name, error = %err, "deploy actor join error");
                 poll
             }
         };
@@ -477,11 +526,11 @@ async fn run_deploy_actor(
 
 async fn wait_deploy_coalesce(
     state_dir: &Path,
-    deploy_cfg: &DeployConfig,
+    env_name: &str,
+    window: f64,
     notify: &Arc<Notify>,
     stop_rx: &mut watch::Receiver<bool>,
 ) {
-    let window = deploy_cfg.coalesce_seconds;
     if window <= 0.0 {
         return;
     }
@@ -497,7 +546,7 @@ async fn wait_deploy_coalesce(
         Some((latest, already))
     };
 
-    let Some((mut seen, already)) = check_latest(state_dir, &deploy_cfg.env) else {
+    let Some((mut seen, already)) = check_latest(state_dir, env_name) else {
         return;
     };
     if already {
@@ -518,7 +567,7 @@ async fn wait_deploy_coalesce(
             () = notify.notified() => {}
             () = tokio::time::sleep(wait) => {}
         }
-        if let Some((cur, _)) = check_latest(state_dir, &deploy_cfg.env)
+        if let Some((cur, _)) = check_latest(state_dir, env_name)
             && cur != seen
         {
             seen = cur;

@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::domain::{BatchAssembly, Result, Submission, WorktreeMode};
+use crate::domain::{
+    BatchAssembly, GateDecision, GatePhase, ProofPublishOutcome, Result, Submission, WorktreeMode,
+};
 
 /// Clock source (real system time in prod, injected deterministic clock in simulations).
 pub trait ClockPort: Send + Sync {
@@ -242,6 +244,94 @@ pub trait ReleaserPort: Send + Sync {
         manifest: &Value,
         trace_id: Option<&str>,
     ) -> Result<ReleaseResult>;
+}
+
+/// Active exclusive per-environment deploy lock guard; releases the lock when dropped.
+pub trait DeployLockGuard: Send + std::fmt::Debug {}
+
+/// Explicit outcome of trying to acquire a per-environment deploy lock.
+#[derive(Debug)]
+pub enum LockAcquireOutcome {
+    Acquired(Box<dyn DeployLockGuard>),
+    Busy { holder: String, waited_seconds: f64 },
+}
+
+/// Per-environment mutual exclusion lock port (file lock or in-memory simulation lock).
+pub trait DeployLockPort: Send + Sync {
+    fn acquire(&self, env: &str, commit_sha: &str, wait_seconds: u64)
+    -> Result<LockAcquireOutcome>;
+}
+
+/// Context passed into [`DeployGatePort::evaluate`].
+#[derive(Debug, Clone)]
+pub struct GateContext<'a> {
+    pub env: &'a str,
+    pub commit_sha: &'a str,
+    pub phase: GatePhase,
+    pub manifest: &'a Value,
+    pub trace_id: Option<&'a str>,
+}
+
+/// Composable pre-release / post-release deploy gate port.
+pub trait DeployGatePort: Send + Sync {
+    fn evaluate(&self, ctx: &GateContext<'_>) -> Result<GateDecision>;
+}
+
+/// Optional external deploy proof publisher invoked after a verified release succeeds.
+pub trait ProofPublisherPort: Send + Sync {
+    fn publish(
+        &self,
+        env: &str,
+        commit_sha: &str,
+        proof: &Value,
+        trace_id: Option<&str>,
+    ) -> ProofPublishOutcome;
+}
+
+#[derive(Debug)]
+struct NoopDeployLockGuard;
+
+impl DeployLockGuard for NoopDeployLockGuard {}
+
+/// No-op deploy lock (default when lock port is not attached).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopDeployLock;
+
+impl DeployLockPort for NoopDeployLock {
+    fn acquire(
+        &self,
+        _env: &str,
+        _commit_sha: &str,
+        _wait_seconds: u64,
+    ) -> Result<LockAcquireOutcome> {
+        Ok(LockAcquireOutcome::Acquired(Box::new(NoopDeployLockGuard)))
+    }
+}
+
+/// No-op deploy gate returning [`GateDecision::Pass`].
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopDeployGate;
+
+impl DeployGatePort for NoopDeployGate {
+    fn evaluate(&self, _ctx: &GateContext<'_>) -> Result<GateDecision> {
+        Ok(GateDecision::Pass)
+    }
+}
+
+/// No-op proof publisher returning [`ProofPublishOutcome::Skipped`].
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopProofPublisher;
+
+impl ProofPublisherPort for NoopProofPublisher {
+    fn publish(
+        &self,
+        _env: &str,
+        _commit_sha: &str,
+        _proof: &Value,
+        _trace_id: Option<&str>,
+    ) -> ProofPublishOutcome {
+        ProofPublishOutcome::Skipped
+    }
 }
 
 /// Optional check-graph bootstrap port (`fleet gate init --write` when installed, or no-op).

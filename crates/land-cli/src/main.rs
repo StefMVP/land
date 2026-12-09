@@ -9,14 +9,14 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
-use land_adapters::deploy_shell::{ShellBuilderAdapter, ShellReleaserAdapter};
+use land_adapters::deploy_factory::build_deploy_engine;
 use land_adapters::notifier::{CompositeNotifier, current_notify_session};
 use land_adapters::pre_push_gate::RepoGuardAdapter;
 use land_adapters::signer::SshKeygenSigner;
 use land_adapters::verifier::{AdaptiveVerifier, ShellPreSubmitAdapter};
-use land_core::deploy::DeployEngine;
 use land_core::domain::{
-    DeployEvent, LandError, PrePushGateMode, PriorityTier, SubmissionStatus, VerifyAdapterKind,
+    BuilderSpec, DeployEnvConfig, DeployEvent, DeployLockSpec, LandError, PrePushGateMode,
+    PriorityTier, ProofPublisherSpec, ReleaserSpec, SubmissionStatus, VerifyAdapterKind,
     resolve_trace_id_from_env,
 };
 use land_core::engine::{LandEngine, RECEIPT_NOTES_REF, SubmitOptions};
@@ -193,10 +193,13 @@ enum Commands {
         #[arg(long)]
         reason: String,
     },
-    /// Build immutable digests and release latest landed SHA (coalescing)
+    /// Build immutable digests and release latest landed SHA (or promote verified manifest across environments)
     Deploy {
         #[arg(long, default_value = "staging")]
         env: String,
+        /// Promote a verified manifest from another environment with 0s build time
+        #[arg(long)]
+        promote_from: Option<String>,
         #[arg(long)]
         sha: Option<String>,
         #[arg(long, default_value = ".")]
@@ -204,24 +207,26 @@ enum Commands {
         #[arg(long = "ref")]
         rev: Option<String>,
         #[arg(long)]
-        build_cmd: String,
-        #[arg(long, default_value = "")]
-        release_cmd: String,
+        build_cmd: Option<String>,
+        #[arg(long)]
+        release_cmd: Option<String>,
         #[arg(long)]
         daemon: bool,
-        #[arg(long, default_value_t = 5.0)]
-        poll_seconds: f64,
-        #[arg(long, default_value_t = 0.0)]
-        coalesce_seconds: f64,
-        #[arg(long, default_value_t = 3)]
-        max_failures: u32,
-        #[arg(long, default_value_t = 1800.0)]
-        build_timeout: f64,
+        #[arg(long)]
+        poll_seconds: Option<f64>,
+        #[arg(long)]
+        coalesce_seconds: Option<f64>,
+        #[arg(long)]
+        max_failures: Option<u32>,
+        #[arg(long)]
+        build_timeout: Option<f64>,
     },
     /// List recent land deploy receipts
     Deploys {
         #[arg(long)]
         repo: Option<PathBuf>,
+        #[arg(long)]
+        env: Option<String>,
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
@@ -230,7 +235,9 @@ enum Commands {
         #[arg(long, default_value = "staging")]
         env: String,
         #[arg(long)]
-        release_cmd: String,
+        repo: Option<PathBuf>,
+        #[arg(long)]
+        release_cmd: Option<String>,
         #[arg(long)]
         to_sha: Option<String>,
     },
@@ -677,6 +684,7 @@ fn run_cli(cli: Cli) -> Result<u8> {
         }
         Commands::Deploy {
             env,
+            promote_from,
             sha,
             repo,
             rev,
@@ -690,20 +698,61 @@ fn run_cli(cli: Cli) -> Result<u8> {
         } => {
             let resolved_state = resolve_state_dir_for_repo(&cli.state_dir, Some(&repo));
             let cfg = load_config(&resolved_state)?;
-            let builder = ShellBuilderAdapter::new(build_cmd, build_timeout);
-            let releaser = if release_cmd.trim().is_empty() {
-                None
+            let mut env_cfg = cfg
+                .resolve_environment(&env)
+                .unwrap_or_else(|| DeployEnvConfig {
+                    auto: false,
+                    promote_from: None,
+                    builder: BuilderSpec::None,
+                    releaser: ReleaserSpec::Shadow,
+                    lock: DeployLockSpec::default(),
+                    gates: Vec::new(),
+                    proof_publisher: ProofPublisherSpec::None,
+                    poll_seconds: 5.0,
+                    coalesce_seconds: 0.0,
+                    max_failures: 3,
+                });
+
+            let cli_build_override = build_cmd.is_some();
+            if let Some(cmd) = build_cmd {
+                env_cfg.builder = BuilderSpec::Shell {
+                    cmd,
+                    timeout_seconds: build_timeout.unwrap_or(1800.0),
+                };
+            } else if let Some(timeout) = build_timeout {
+                match &mut env_cfg.builder {
+                    BuilderSpec::Shell {
+                        timeout_seconds, ..
+                    }
+                    | BuilderSpec::CargoRelease {
+                        timeout_seconds, ..
+                    } => *timeout_seconds = timeout,
+                    BuilderSpec::None => {}
+                }
+            }
+            if let Some(cmd) = release_cmd {
+                env_cfg.releaser = if cmd.trim().is_empty() {
+                    ReleaserSpec::Shadow
+                } else {
+                    ReleaserSpec::Shell {
+                        cmd,
+                        timeout_seconds: 600.0,
+                    }
+                };
+            }
+            let effective_promote_from = if let Some(from) = promote_from {
+                env_cfg.promote_from = Some(from.clone());
+                Some(from)
+            } else if !cli_build_override {
+                env_cfg.promote_from.clone()
             } else {
-                Some(ShellReleaserAdapter::new(release_cmd, 600.0))
+                None
             };
-            let eng = DeployEngine::new(
-                cfg,
-                CliGitAdapter,
-                builder,
-                releaser,
-                SshKeygenSigner,
-                SystemClock,
-            )?;
+            let poll_s = poll_seconds.unwrap_or(env_cfg.poll_seconds);
+            let coalesce_s = coalesce_seconds.unwrap_or(env_cfg.coalesce_seconds);
+            let max_fail = max_failures.unwrap_or(env_cfg.max_failures);
+
+            let eng = build_deploy_engine(cfg, &resolved_state, &env_cfg)?;
             let _ = eng.recover_in_flight()?;
 
             if daemon {
@@ -713,10 +762,19 @@ fn run_cli(cli: Cli) -> Result<u8> {
                     );
                     return Ok(2);
                 }
+                if effective_promote_from.is_none() && matches!(env_cfg.builder, BuilderSpec::None)
+                {
+                    emit_err(&json!({
+                        "ok": false,
+                        "error": format!("environment '{env}' has no builder configured; configure environments.{env}.builder or pass --build-cmd")
+                    }));
+                    return Ok(2);
+                }
                 let mut consecutive_failures = 0u32;
-                let poll = Duration::from_secs_f64(poll_seconds.max(0.2));
+                let poll = Duration::from_secs_f64(poll_s.max(0.2));
                 loop {
-                    if coalesce_seconds > 0.0
+                    if coalesce_s > 0.0
+                        && effective_promote_from.is_none()
                         && let Some(mut seen) = eng.db.latest_landed_sha()?
                     {
                         let already = eng
@@ -726,8 +784,8 @@ fn run_cli(cli: Cli) -> Result<u8> {
                         if !already {
                             let start = Instant::now();
                             let mut last = Instant::now();
-                            let win = Duration::from_secs_f64(coalesce_seconds);
-                            let max_w = Duration::from_secs_f64(coalesce_seconds * 2.0);
+                            let win = Duration::from_secs_f64(coalesce_s);
+                            let max_w = Duration::from_secs_f64(coalesce_s * 2.0);
                             while start.elapsed() < max_w && last.elapsed() < win {
                                 std::thread::sleep(Duration::from_millis(250));
                                 if let Some(cur) = eng.db.latest_landed_sha()?
@@ -739,16 +797,34 @@ fn run_cli(cli: Cli) -> Result<u8> {
                             }
                         }
                     }
-                    if let Some(ev) = eng.step(&env, None, max_failures, 1, |s| {
-                        std::thread::sleep(Duration::from_secs_f64(s));
-                    })? {
+                    let next_ev = if let Some(ref from_env) = effective_promote_from {
+                        if let Some(upstream) = eng.db.latest_deploy(from_env)?
+                            && upstream.status == land_core::domain::DeployStatus::Succeeded
+                            && eng
+                                .db
+                                .latest_deploy(&env)?
+                                .is_none_or(|d| d.commit_sha != upstream.commit_sha)
+                        {
+                            Some(eng.promote(&upstream.commit_sha, from_env, &env)?)
+                        } else {
+                            None
+                        }
+                    } else {
+                        eng.step(&env, None, max_fail, 1, |s| {
+                            std::thread::sleep(Duration::from_secs_f64(s));
+                        })?
+                    };
+                    if let Some(ev) = next_ev {
                         emit_compact(&ev);
                         let failed_sha = match &ev {
                             DeployEvent::BuildFailed { commit_sha, .. }
                             | DeployEvent::ReleaseFailed { commit_sha, .. } => {
                                 Some(commit_sha.clone())
                             }
-                            DeployEvent::ShadowBuilt { .. }
+                            DeployEvent::LockBusy { .. }
+                            | DeployEvent::GateBlocked { .. }
+                            | DeployEvent::ApprovalRequired { .. }
+                            | DeployEvent::ShadowBuilt { .. }
                             | DeployEvent::Succeeded { .. }
                             | DeployEvent::Promoted { .. }
                             | DeployEvent::RolledBack { .. } => None,
@@ -756,8 +832,7 @@ fn run_cli(cli: Cli) -> Result<u8> {
                         if let Some(fsha) = failed_sha {
                             consecutive_failures = consecutive_failures.saturating_add(1);
                             let exp = consecutive_failures.saturating_sub(1).min(5);
-                            let backoff =
-                                (poll_seconds.max(30.0) * f64::from(1u32 << exp)).min(600.0);
+                            let backoff = (poll_s.max(30.0) * f64::from(1u32 << exp)).min(600.0);
                             let end = Instant::now() + Duration::from_secs_f64(backoff);
                             while Instant::now() < end {
                                 std::thread::sleep(poll.min(Duration::from_secs(2)));
@@ -770,6 +845,14 @@ fn run_cli(cli: Cli) -> Result<u8> {
                             }
                         } else {
                             consecutive_failures = 0;
+                            if matches!(
+                                ev,
+                                DeployEvent::LockBusy { .. }
+                                    | DeployEvent::GateBlocked { .. }
+                                    | DeployEvent::ApprovalRequired { .. }
+                            ) {
+                                std::thread::sleep(Duration::from_secs_f64(poll_s.max(5.0)));
+                            }
                         }
                     } else {
                         consecutive_failures = 0;
@@ -788,7 +871,40 @@ fn run_cli(cli: Cli) -> Result<u8> {
             } else {
                 sha
             };
-            let ev = eng.step(&env, target.as_deref(), max_failures, 1, |s| {
+
+            if let Some(from_env) = effective_promote_from {
+                let promote_sha = if let Some(s) = target {
+                    s
+                } else if let Some(upstream) = eng.db.latest_deploy(&from_env)? {
+                    upstream.commit_sha
+                } else {
+                    emit_err(&json!({
+                        "ok": false,
+                        "error": format!("no verified {from_env} deploy found to promote to {env}")
+                    }));
+                    return Ok(2);
+                };
+                match eng.promote(&promote_sha, &from_env, &env) {
+                    Ok(ev) => {
+                        emit_compact(&ev);
+                        return Ok(deploy_event_exit_code(&ev));
+                    }
+                    Err(e) => {
+                        emit_err(&json!({"ok": false, "error": e.to_string()}));
+                        return Ok(2);
+                    }
+                }
+            }
+
+            if matches!(env_cfg.builder, BuilderSpec::None) {
+                emit_err(&json!({
+                    "ok": false,
+                    "error": format!("environment '{env}' has no builder configured; configure environments.{env}.builder in .land/config.json or pass --build-cmd")
+                }));
+                return Ok(2);
+            }
+
+            let ev = eng.step(&env, target.as_deref(), max_fail, 1, |s| {
                 std::thread::sleep(Duration::from_secs_f64(s));
             })?;
             match ev {
@@ -797,42 +913,54 @@ fn run_cli(cli: Cli) -> Result<u8> {
                     Ok(0)
                 }
                 Some(e) => {
-                    let ok = matches!(
-                        e,
-                        DeployEvent::Succeeded { .. } | DeployEvent::ShadowBuilt { .. }
-                    );
                     emit_compact(&e);
-                    Ok(u8::from(!ok))
+                    Ok(deploy_event_exit_code(&e))
                 }
             }
         }
-        Commands::Deploys { repo, limit } => {
+        Commands::Deploys { repo, env, limit } => {
             let resolved_state = resolve_state_dir_for_repo(&cli.state_dir, repo.as_deref());
             let engine = build_engine(&resolved_state)?;
-            emit_pretty(&engine.db.list_deploys(limit)?);
+            let mut deploys = engine.db.list_deploys(limit)?;
+            if let Some(env_filter) = env {
+                deploys.retain(|d| d.env == env_filter);
+            }
+            emit_pretty(&deploys);
             Ok(0)
         }
         Commands::Rollback {
             env,
+            repo,
             release_cmd,
             to_sha,
         } => {
-            let cfg = load_config(&cli.state_dir)?;
-            let builder = ShellBuilderAdapter::new("true".to_owned(), 60.0);
-            let releaser = Some(ShellReleaserAdapter::new(release_cmd, 600.0));
-            let eng = DeployEngine::new(
-                cfg,
-                CliGitAdapter,
-                builder,
-                releaser,
-                SshKeygenSigner,
-                SystemClock,
-            )?;
+            let resolved_state = resolve_state_dir_for_repo(&cli.state_dir, repo.as_deref());
+            let cfg = load_config(&resolved_state)?;
+            let mut env_cfg = cfg
+                .resolve_environment(&env)
+                .unwrap_or_else(|| DeployEnvConfig {
+                    auto: false,
+                    promote_from: None,
+                    builder: BuilderSpec::None,
+                    releaser: ReleaserSpec::Shadow,
+                    lock: DeployLockSpec::default(),
+                    gates: Vec::new(),
+                    proof_publisher: ProofPublisherSpec::None,
+                    poll_seconds: 5.0,
+                    coalesce_seconds: 0.0,
+                    max_failures: 3,
+                });
+            if let Some(cmd) = release_cmd {
+                env_cfg.releaser = ReleaserSpec::Shell {
+                    cmd,
+                    timeout_seconds: 600.0,
+                };
+            }
+            let eng = build_deploy_engine(cfg, &resolved_state, &env_cfg)?;
             match eng.rollback(&env, to_sha.as_deref()) {
                 Ok(ev) => {
-                    let ok = matches!(ev, DeployEvent::RolledBack { .. });
                     emit_compact(&ev);
-                    Ok(u8::from(!ok))
+                    Ok(deploy_event_exit_code(&ev))
                 }
                 Err(e) => {
                     emit_err(&json!({"ok": false, "error": e.to_string()}));
@@ -917,6 +1045,19 @@ fn run_cli(cli: Cli) -> Result<u8> {
             emit_pretty(&report);
             Ok(u8::from(report.total_findings > 0))
         }
+    }
+}
+
+fn deploy_event_exit_code(ev: &DeployEvent) -> u8 {
+    match ev {
+        DeployEvent::Succeeded { .. }
+        | DeployEvent::ShadowBuilt { .. }
+        | DeployEvent::Promoted { .. }
+        | DeployEvent::RolledBack { .. } => 0,
+        DeployEvent::LockBusy { .. }
+        | DeployEvent::GateBlocked { .. }
+        | DeployEvent::ApprovalRequired { .. } => 75,
+        DeployEvent::BuildFailed { .. } | DeployEvent::ReleaseFailed { .. } => 1,
     }
 }
 

@@ -1,6 +1,12 @@
 //! Optional external adapters (local shell, optional `fleet`, optional `hc`, OpenSSH `ssh-keygen`, `flock`).
 
+pub mod deploy_binary;
+pub mod deploy_factory;
+pub mod deploy_gate;
+pub mod deploy_lock;
+pub mod deploy_proof;
 pub mod deploy_shell;
+pub mod deploy_ssh_manifest;
 pub mod gate_bootstrap;
 pub mod lock;
 pub mod notifier;
