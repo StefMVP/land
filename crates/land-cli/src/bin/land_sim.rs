@@ -14,8 +14,8 @@ use std::sync::{Arc, Mutex};
 use clap::{Parser, ValueEnum};
 use land_core::deploy::DeployEngine;
 use land_core::domain::{
-    BatchAssembly, DeployEvent, DeployStatus, LandConfig, PrePushGateMode, PriorityTier, Result,
-    StepEvent, Submission, SubmissionStatus, VerifyAdapterKind,
+    AssemblyReject, BatchAssembly, DeployEvent, DeployStatus, LandConfig, PrePushGateMode,
+    PriorityTier, Result, StepEvent, Submission, SubmissionStatus, VerifyAdapterKind,
 };
 use land_core::engine::LandEngine;
 use land_core::ports::{
@@ -157,12 +157,15 @@ impl GitPort for &SimGit {
     ) -> Result<BatchAssembly> {
         let mut applied_ids = Vec::new();
         let mut landed_shas = BTreeMap::new();
-        let mut conflicts = Vec::new();
+        let mut rejected = Vec::new();
         let mut tip = base_sha.to_owned();
         if let Ok(mut g) = self.0.lock() {
             for s in subs {
                 if g.conflict_shas.contains(&s.commit_sha) {
-                    conflicts.push((s.id, "simulated conflict".to_owned()));
+                    rejected.push((
+                        s.id,
+                        AssemblyReject::MergeConflict("simulated conflict".to_owned()),
+                    ));
                     continue;
                 }
                 g.next_commit += 1;
@@ -176,7 +179,7 @@ impl GitPort for &SimGit {
             tip_sha: tip,
             applied_ids,
             landed_shas,
-            conflicts,
+            rejected,
         })
     }
     fn apply_autofix(

@@ -891,3 +891,87 @@ fn multi_commit_batch_isolates_single_conflict_and_lands_clean_siblings() -> Tes
     );
     Ok(())
 }
+
+#[test]
+fn already_landed_change_is_rejected_as_no_changes_not_landed_empty() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let (origin, wt) = setup_git_pair(tmp.path(), "no-empty")?;
+    let wt_s = wt.to_string_lossy().into_owned();
+    let (rc_init, out_init, err_init) = run_land(
+        &[
+            "init",
+            "--repo",
+            &wt_s,
+            "--verify-cmd",
+            "true",
+            "--no-gate-init",
+        ],
+        &[],
+    )?;
+    assert_eq!(rc_init, 0, "init failed: {out_init}\n{err_init}");
+    run_git(&wt, &["add", ".gitignore"])?;
+    run_git(&wt, &["commit", "-m", "ignore .land"])?;
+    run_git(&wt, &["push", "origin", "main"])?;
+    let base_sha = run_git(&wt, &["rev-parse", "HEAD"])?;
+
+    // The same change twice under two SHAs: a re-submission after the first one landed.
+    for (branch, msg) in [("first", "add a.txt"), ("again", "add a.txt (resubmitted)")] {
+        run_git(&wt, &["checkout", "-b", branch, &base_sha])?;
+        std::fs::write(wt.join("a.txt"), "same\n")?;
+        run_git(&wt, &["add", "a.txt"])?;
+        run_git(&wt, &["commit", "-m", msg])?;
+    }
+    run_git(&wt, &["checkout", "main"])?;
+
+    let sd_s = wt.join(".land").to_string_lossy().into_owned();
+    let mut ids = Vec::new();
+    for branch in ["first", "again"] {
+        let (rc, out, err) = run_land(
+            &[
+                "--state-dir",
+                &sd_s,
+                "submit",
+                "--repo",
+                &wt_s,
+                "--ref",
+                branch,
+            ],
+            &[],
+        )?;
+        assert_eq!(rc, 0, "submit {branch} failed: {out}\n{err}");
+        ids.push(
+            serde_json::from_str::<Value>(&out)?["submission_id"]
+                .as_i64()
+                .unwrap_or(0),
+        );
+        let (rc_run, out_run, err_run) = run_land(&["--state-dir", &sd_s, "run"], &[])?;
+        assert_eq!(rc_run, 0, "run failed: {out_run}\n{err_run}");
+    }
+
+    let db = QueueDb::open(&wt.join(".land/queue.db"))?;
+    let first = db.get_submission(ids[0])?.ok_or("missing first")?;
+    assert_eq!(first.status.as_str(), "landed");
+    let again = db.get_submission(ids[1])?.ok_or("missing again")?;
+    assert_eq!(
+        again.status.as_str(),
+        "rejected",
+        "reason: {:?}",
+        again.reason
+    );
+    assert!(
+        again
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.starts_with("no_changes:")),
+        "expected no_changes reason, got {:?}",
+        again.reason
+    );
+    // main holds exactly one commit on top of the base and none of them is empty.
+    let landed = run_git(&origin, &["rev-list", &format!("{base_sha}..main")])?;
+    assert_eq!(
+        landed.lines().count(),
+        1,
+        "commits on main after base: {landed}"
+    );
+    Ok(())
+}

@@ -543,11 +543,11 @@ where
             &self.config.regen_cmd,
         )?;
 
-        let conflicted_ids: Vec<i64> = assembly.conflicts.iter().map(|(id, _)| *id).collect();
-        for (conflict_id, detail) in &assembly.conflicts {
+        let conflicted_ids: Vec<i64> = assembly.rejected.iter().map(|(id, _)| *id).collect();
+        for (rejected_id, why) in &assembly.rejected {
             self.db.mark_rejected(
-                *conflict_id,
-                &format!("merge_conflict: {detail}"),
+                *rejected_id,
+                &why.reason(&self.config.branch),
                 self.clock.now(),
             )?;
         }
@@ -704,7 +704,7 @@ where
             &self.config.regen_prefixes,
             &self.config.regen_cmd,
         )?;
-        if !assembly_b.conflicts.is_empty() || assembly_b.applied_ids.is_empty() {
+        if !assembly_b.rejected.is_empty() || assembly_b.applied_ids.is_empty() {
             return Ok(None);
         }
         let subs_b: Vec<Submission> = queued_b
@@ -767,7 +767,7 @@ where
                 tip_sha: assembly_b.tip_sha.clone(),
                 applied_ids: combined_ids.clone(),
                 landed_shas: combined_shas,
-                conflicts: Vec::new(),
+                rejected: Vec::new(),
             };
             let mut combined_subs = subs_a.to_vec();
             combined_subs.extend_from_slice(&subs_b);
@@ -976,8 +976,8 @@ where
             &self.config.regen_prefixes,
             &self.config.regen_cmd,
         )?;
-        if !left_asm.conflicts.is_empty()
-            || !right_asm.conflicts.is_empty()
+        if !left_asm.rejected.is_empty()
+            || !right_asm.rejected.is_empty()
             || left_asm.applied_ids.is_empty()
             || right_asm.applied_ids.is_empty()
         {

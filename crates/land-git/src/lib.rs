@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
 
-use land_core::domain::{BatchAssembly, LandError, Result, Submission};
+use land_core::domain::{AssemblyReject, BatchAssembly, LandError, Result, Submission};
 use land_core::engine::RECEIPT_NOTES_REF;
 use land_core::ports::{GitPort, PushOutcome};
 use land_core::signal::head_chars;
@@ -310,7 +310,7 @@ impl GitPort for CliGitAdapter {
         let mut current = base_sha.to_owned();
         let mut applied_ids = Vec::new();
         let mut landed_shas = BTreeMap::new();
-        let mut conflicts = Vec::new();
+        let mut rejected = Vec::new();
 
         for sub in submissions {
             let (mut tree_sha, mut err) =
@@ -338,9 +338,13 @@ impl GitPort for CliGitAdapter {
                 }
             }
             let Some(tree) = tree_sha else {
-                conflicts.push((sub.id, err));
+                rejected.push((sub.id, AssemblyReject::MergeConflict(err)));
                 continue;
             };
+            if tree == self.tree_of(mirror, &current)? {
+                rejected.push((sub.id, AssemblyReject::NoChanges));
+                continue;
+            }
             let new_commit = Self::create_rebased_commit(mirror, &current, &tree, &sub.commit_sha)?;
             current.clone_from(&new_commit);
             applied_ids.push(sub.id);
@@ -352,7 +356,7 @@ impl GitPort for CliGitAdapter {
             tip_sha: current,
             applied_ids,
             landed_shas,
-            conflicts,
+            rejected,
         })
     }
 

@@ -461,6 +461,28 @@ pub struct Deploy {
     pub trace_id: Option<String>,
 }
 
+/// Why assembly could not apply a submission onto the batch tip.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AssemblyReject {
+    /// The commit does not apply cleanly; the detail names the conflicting paths.
+    MergeConflict(String),
+    /// The commit applies but changes nothing: its changes are already on the branch.
+    NoChanges,
+}
+
+impl AssemblyReject {
+    /// Rejection reason stored on the submission and sent to its session.
+    #[must_use]
+    pub fn reason(&self, branch: &str) -> String {
+        match self {
+            Self::MergeConflict(detail) => format!("merge_conflict: {detail}"),
+            Self::NoChanges => format!(
+                "no_changes: its changes are already on {branch}, so landing it would add an empty commit; deliver against the commit already on {branch}"
+            ),
+        }
+    }
+}
+
 /// Result of in-memory linear rebase assembly.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BatchAssembly {
@@ -468,7 +490,7 @@ pub struct BatchAssembly {
     pub tip_sha: String,
     pub applied_ids: Vec<i64>,
     pub landed_shas: BTreeMap<i64, String>,
-    pub conflicts: Vec<(i64, String)>,
+    pub rejected: Vec<(i64, AssemblyReject)>,
 }
 
 /// Aggregated batch status summary inside `QueueMetrics`.
