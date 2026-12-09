@@ -232,6 +232,14 @@ impl GitPort for &SimGit {
     fn unlanded_parents(&self, _r: &Path, _b: &str, _c: &str) -> Result<Vec<String>> {
         Ok(Vec::new())
     }
+    fn revert_inputs(
+        &self,
+        _r: &Path,
+        _c: &str,
+        _since: f64,
+    ) -> Result<land_core::revert::RevertInputs> {
+        Ok(land_core::revert::RevertInputs::default())
+    }
     fn fetch_ref_from_repo(&self, _m: &Path, _r: &Path, rev: &str) -> Result<String> {
         Ok(rev.to_owned())
     }

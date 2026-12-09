@@ -9,6 +9,7 @@ use std::process::Command;
 use land_core::domain::{AssemblyReject, BatchAssembly, LandError, Result, Submission};
 use land_core::engine::RECEIPT_NOTES_REF;
 use land_core::ports::{GitPort, PushOutcome};
+use land_core::revert::{LandedCommit, RevertInputs, parse_zero_context_diff};
 use land_core::signal::head_chars;
 use serde_json::Value;
 
@@ -38,6 +39,37 @@ impl CliGitAdapter {
                 "git {} failed ({}): {detail}",
                 args.join(" "),
                 out.status.code().unwrap_or(-1)
+            )));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    }
+
+    /// `run_git` with `input` written to stdin from a separate thread (no pipe deadlock).
+    fn run_git_stdin(repo: &Path, args: &[&str], input: String) -> Result<String> {
+        use std::io::Write as _;
+        let mut child = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+        let writer = child.stdin.take().map(|mut pipe| {
+            std::thread::spawn(move || {
+                let _ = pipe.write_all(input.as_bytes());
+            })
+        });
+        let out = child.wait_with_output()?;
+        if let Some(handle) = writer {
+            let _ = handle.join();
+        }
+        if !out.status.success() {
+            return Err(LandError::Git(format!(
+                "git {} failed ({}): {}",
+                args.join(" "),
+                out.status.code().unwrap_or(-1),
+                String::from_utf8_lossy(&out.stderr).trim()
             )));
         }
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
@@ -636,6 +668,94 @@ impl GitPort for CliGitAdapter {
             ],
         )?;
         Ok(out.lines().map(str::to_owned).collect())
+    }
+
+    fn revert_inputs(
+        &self,
+        repo_path: &Path,
+        commit_sha: &str,
+        since: f64,
+    ) -> Result<RevertInputs> {
+        let message = Self::commit_message(repo_path, commit_sha)?;
+        let parent = format!("{commit_sha}^");
+        if Self::run_git(repo_path, &["rev-parse", "--verify", "-q", &parent]).is_err() {
+            return Ok(RevertInputs {
+                message,
+                ..RevertInputs::default()
+            });
+        }
+        let diff = Self::run_git(
+            repo_path,
+            &[
+                "-c",
+                "core.quotePath=false",
+                "diff",
+                "-U0",
+                "--no-renames",
+                "--no-color",
+                "--no-ext-diff",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                &parent,
+                commit_sha,
+            ],
+        )?;
+        let delta = parse_zero_context_diff(&diff);
+        if delta.is_empty() {
+            return Ok(RevertInputs {
+                message,
+                delta,
+                recent: Vec::new(),
+            });
+        }
+        // Whole seconds are enough for a 24 h window. git reads `@0` as no date, so the floor is 1.
+        #[allow(clippy::cast_possible_truncation)]
+        let since_arg = format!("--since=@{}", since.max(1.0) as i64);
+        // Paths go through stdin (`--stdin`: revisions, then `--`, then pathspecs) so a commit
+        // with tens of thousands of files does not hit the argument length limit.
+        let mut stdin = format!("{parent}\n--\n");
+        for path in delta.keys() {
+            stdin.push_str(path);
+            stdin.push('\n');
+        }
+        let log = Self::run_git_stdin(
+            repo_path,
+            &[
+                "--literal-pathspecs",
+                "-c",
+                "core.quotePath=false",
+                "log",
+                "--stdin",
+                "--no-merges",
+                &since_arg,
+                "--format=%x01%H %s",
+                "-p",
+                "-U0",
+                "--no-renames",
+                "--no-color",
+                "--no-ext-diff",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+            ],
+            stdin,
+        )?;
+        let recent = log
+            .split('\u{1}')
+            .filter_map(|chunk| {
+                let (head, body) = chunk.split_once('\n').unwrap_or((chunk, ""));
+                let (sha, subject) = head.split_once(' ').unwrap_or((head, ""));
+                (!sha.trim().is_empty()).then(|| LandedCommit {
+                    sha: sha.trim().to_owned(),
+                    subject: subject.trim().to_owned(),
+                    delta: parse_zero_context_diff(body),
+                })
+            })
+            .collect();
+        Ok(RevertInputs {
+            message,
+            delta,
+            recent,
+        })
     }
 
     fn fetch_ref_from_repo(

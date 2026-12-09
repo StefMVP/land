@@ -15,6 +15,7 @@ use crate::ports::{
     ClockPort, GitPort, NoopPrePushGate, NotifierPort, PrePushGatePort, PrePushGateRequest,
     PreSubmitPort, PushOutcome, ReceiptSignerPort, VerifierPort, VerifyRequest,
 };
+use crate::revert::{SILENT_REVERT_WINDOW_SECONDS, find_silent_reverts, silent_revert_message};
 use crate::signal::{format_failure_summary, sha256_short, tail_chars};
 use crate::store::{EnqueueParams, QueueDb};
 
@@ -296,6 +297,26 @@ where
                 "commit subject {title:?} marks unfinished work, and land keeps the subject on {branch}. Write the real subject (git commit --amend -m \"type(scope): what changed\") and submit again.",
                 branch = self.config.branch,
             )));
+        }
+        // Runs even with --skip-precheck: a silent revert of landed work is never intended.
+        let reverts = self
+            .git
+            .revert_inputs(
+                repo_path,
+                &commit_sha,
+                self.clock.now() - SILENT_REVERT_WINDOW_SECONDS,
+            )
+            .map(|inputs| find_silent_reverts(&inputs));
+        if !matches!(&reverts, Ok(found) if found.is_empty()) {
+            let _ = self
+                .git
+                .prune_submission_ref(&self.config.mirror_path, &sub_ref);
+            return Err(match reverts {
+                Ok(found) => {
+                    LandError::InvalidArg(silent_revert_message(&self.config.branch, &found))
+                }
+                Err(e) => e,
+            });
         }
         if !opts.skip_precheck && !self.config.pre_submit_cmd.trim().is_empty() {
             let res = self.pre_submit.run_pre_submit(

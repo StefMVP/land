@@ -104,6 +104,16 @@ pub trait GitPort: Send + Sync {
         commit_sha: &str,
     ) -> Result<Vec<String>>;
 
+    /// Inputs for the silent-revert guard: the message and `commit^..commit` line changes of
+    /// `commit_sha` in `repo_path`, plus the non-merge commits in `commit^`'s history committed at
+    /// or after `since` (Unix seconds) that touch the same paths. A root commit has none.
+    fn revert_inputs(
+        &self,
+        repo_path: &Path,
+        commit_sha: &str,
+        since: f64,
+    ) -> Result<crate::revert::RevertInputs>;
+
     /// Fetch arbitrary local ref into mirror without touching the target branch (for feature deploys).
     fn fetch_ref_from_repo(
         &self,

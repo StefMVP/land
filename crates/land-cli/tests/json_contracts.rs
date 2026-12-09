@@ -1022,3 +1022,111 @@ fn submit_refuses_a_wip_subject_and_accepts_the_real_one() -> TestResult {
     assert_eq!(rc, 0, "real subject refused: {out}\n{err}");
     Ok(())
 }
+
+const ROLLUP_BEFORE_FIX: &str = "def build_day(conn, store, day):\n    ranges = merge_ranges(segments(conn, store, day))\n    rollup = Rollup(store=store, day=day)\n    rollup.segment_count = len(ranges)\n    if rollup.segment_count != count_segments(conn, store, day):\n        rollup.source = \"live\"\n    return save_rollup(conn, rollup)\n";
+const ROLLUP_AFTER_FIX: &str = "def build_day(conn, store, day):\n    raw_count = retained_day_segments(conn, store, day)\n    ranges = merge_ranges(segments(conn, store, day))\n    rollup = Rollup(store=store, day=day)\n    rollup.segment_count = raw_count\n    if rollup.segment_count != retained_day_segments(conn, store, day):\n        rollup.source = \"rebuilt\"\n    return save_rollup(conn, rollup)\n";
+
+/// 2026-12-08 production incident: a worker squashed with `git reset --soft origin/main` while its
+/// index held an old copy of a file that another commit had just fixed. Land must refuse that
+/// silent revert, accept the same work after a real rebase, and accept a revert that names it.
+#[test]
+fn submit_refuses_a_silent_revert_of_recent_landed_work() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let (_origin, wt) = setup_git_pair(tmp.path(), "silent-revert")?;
+    let wt_s = wt.to_string_lossy().into_owned();
+    let (rc_init, out_init, err_init) = run_land(
+        &[
+            "init",
+            "--repo",
+            &wt_s,
+            "--verify-cmd",
+            "true",
+            "--no-gate-init",
+        ],
+        &[],
+    )?;
+    assert_eq!(rc_init, 0, "init failed: {out_init}\n{err_init}");
+    std::fs::write(wt.join("rollup.py"), ROLLUP_BEFORE_FIX)?;
+    run_git(&wt, &["add", ".gitignore", "rollup.py"])?;
+    run_git(&wt, &["commit", "-m", "feat: footage rollups"])?;
+    run_git(&wt, &["push", "origin", "main"])?;
+
+    // Worker A starts lazy-fetch work on the old base.
+    run_git(&wt, &["checkout", "-b", "lazy"])?;
+    std::fs::write(wt.join("hls.ts"), "export const lazyFetch = true;\n")?;
+    run_git(&wt, &["add", "hls.ts"])?;
+    run_git(
+        &wt,
+        &["commit", "-m", "perf(video): fetch HLS windows lazily"],
+    )?;
+    let lazy = run_git(&wt, &["rev-parse", "HEAD"])?;
+
+    // Worker B's fix lands on main meanwhile.
+    run_git(&wt, &["checkout", "-b", "fix", "origin/main"])?;
+    std::fs::write(wt.join("rollup.py"), ROLLUP_AFTER_FIX)?;
+    run_git(
+        &wt,
+        &["commit", "-am", "fix(central): store raw segment counts"],
+    )?;
+    run_git(&wt, &["push", "origin", "HEAD:main"])?;
+    let fix = run_git(&wt, &["rev-parse", "HEAD"])?;
+    let fix10 = &fix[..10];
+
+    // Worker A squashes onto the new base with the old index: the diff reverts the fix.
+    run_git(&wt, &["checkout", "-B", "lazy", &lazy])?;
+    run_git(&wt, &["fetch", "origin"])?;
+    run_git(&wt, &["reset", "--soft", "origin/main"])?;
+    run_git(
+        &wt,
+        &["commit", "-m", "perf(video): fetch HLS windows lazily"],
+    )?;
+
+    let sd_s = wt.join(".land").to_string_lossy().into_owned();
+    let submit = [
+        "--state-dir",
+        &sd_s,
+        "submit",
+        "--repo",
+        &wt_s,
+        "--ref",
+        "HEAD",
+    ];
+    let (rc, out, err) = run_land(&submit, &[])?;
+    let text = format!("{out}{err}");
+    assert_ne!(rc, 0, "silent revert was queued: {out}");
+    assert!(
+        text.contains(&format!("{fix10} fix(central): store raw segment counts"))
+            && text.contains("rollup.py")
+            && text.contains("git rebase origin/main")
+            && text.contains(&format!("Reverts: {fix10}")),
+        "rejection must name the reverted commit and the fix: {text}"
+    );
+
+    // The same work after a real rebase keeps the fix and is accepted.
+    run_git(&wt, &["checkout", "-B", "lazy", &lazy])?;
+    run_git(&wt, &["rebase", "origin/main"])?;
+    let (rc, out, err) = run_land(&submit, &[])?;
+    assert_eq!(rc, 0, "clean rebase refused: {out}\n{err}");
+
+    // An intended revert passes once it names the commit, in either form.
+    run_git(&wt, &["checkout", "-B", "undo", "origin/main"])?;
+    run_git(&wt, &["revert", "--no-edit", &fix])?;
+    let (rc, out, err) = run_land(&submit, &[])?;
+    assert_eq!(rc, 0, "git revert refused: {out}\n{err}");
+    run_git(
+        &wt,
+        &[
+            "commit",
+            "--amend",
+            "-m",
+            "revert(central): back out raw counts",
+        ],
+    )?;
+    let (rc, out, _) = run_land(&submit, &[])?;
+    assert_ne!(rc, 0, "unnamed revert was queued: {out}");
+    let trailer = format!("revert(central): back out raw counts\n\nReverts: {fix10}");
+    run_git(&wt, &["commit", "--amend", "-m", &trailer])?;
+    let (rc, out, err) = run_land(&submit, &[])?;
+    assert_eq!(rc, 0, "Reverts: trailer refused: {out}\n{err}");
+    Ok(())
+}
