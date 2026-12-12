@@ -729,6 +729,104 @@ impl LandConfig {
     }
 }
 
+/// Backoff delays (in seconds) after each retryable wake delivery failure (1-based attempt).
+pub const NOTIFY_BACKOFF_SCHEDULE_SECONDS: &[f64] = &[30.0, 60.0, 120.0, 300.0];
+
+/// Maximum number of wake delivery attempts before a notification is abandoned permanently.
+pub const MAX_NOTIFY_ATTEMPTS: u32 = 5;
+
+/// Explicit closed state machine for terminal wake notification delivery.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum NotifyState {
+    Pending,
+    Backoff { attempts: u32, next_attempt_at: f64 },
+    Delivered { notified_at: f64 },
+    Abandoned { attempts: u32, abandoned_at: f64 },
+}
+
+impl NotifyState {
+    /// Backoff delay in seconds after the `attempt`-th retryable failure (`attempt >= 1`).
+    #[must_use]
+    pub fn backoff_seconds_for_attempt(attempt: u32) -> f64 {
+        let idx = usize::try_from(attempt.saturating_sub(1)).unwrap_or(0);
+        NOTIFY_BACKOFF_SCHEDULE_SECONDS
+            .get(idx)
+            .or_else(|| NOTIFY_BACKOFF_SCHEDULE_SECONDS.last())
+            .copied()
+            .unwrap_or(300.0)
+    }
+
+    /// True if a delivery attempt is due at `now`.
+    #[must_use]
+    pub fn is_due(self, now: f64) -> bool {
+        match self {
+            Self::Pending => true,
+            Self::Backoff {
+                next_attempt_at, ..
+            } => now >= next_attempt_at,
+            Self::Delivered { .. } | Self::Abandoned { .. } => false,
+        }
+    }
+
+    /// Advance the delivery state machine given a delivery attempt outcome at `now`.
+    #[must_use]
+    pub fn transition(self, delivered_or_gone: bool, now: f64) -> Self {
+        match self {
+            Self::Delivered { .. } | Self::Abandoned { .. } => self,
+            Self::Pending => Self::apply_attempt(0, delivered_or_gone, now),
+            Self::Backoff { attempts, .. } => Self::apply_attempt(attempts, delivered_or_gone, now),
+        }
+    }
+
+    fn apply_attempt(prev_attempts: u32, delivered_or_gone: bool, now: f64) -> Self {
+        if delivered_or_gone {
+            return Self::Delivered { notified_at: now };
+        }
+        let attempts = prev_attempts.saturating_add(1);
+        if attempts >= MAX_NOTIFY_ATTEMPTS {
+            Self::Abandoned {
+                attempts,
+                abandoned_at: now,
+            }
+        } else {
+            let delay = Self::backoff_seconds_for_attempt(attempts);
+            Self::Backoff {
+                attempts,
+                next_attempt_at: now + delay,
+            }
+        }
+    }
+}
+
+/// Build a stable, CLI-safe repo scope token (`<slug>-<hash8>`) from repo name and queue DB path.
+#[must_use]
+pub fn repo_notify_scope(repo_name: &str, db_path: &std::path::Path) -> String {
+    let slug: String = repo_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .take(24)
+        .collect();
+    let slug = slug.trim_matches('-');
+    let slug = if slug.is_empty() { "repo" } else { slug };
+    let full_hash = crate::signal::sha256_short(&db_path.to_string_lossy());
+    let short_hash = &full_hash[..8.min(full_hash.len())];
+    format!("{slug}-{short_hash}")
+}
+
+/// Build a deterministic repo-scoped wake event ID for `fleet signal --event-id`.
+#[must_use]
+pub fn wake_event_id(repo_scope: &str, sub_id: i64, status: SubmissionStatus) -> String {
+    let scope = repo_scope.trim();
+    let scope = if scope.is_empty() { "repo" } else { scope };
+    format!("land:{scope}:{sub_id}:{status}")
+}
+
 /// One queued/verifying/terminal submission row.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Submission {
@@ -746,10 +844,38 @@ pub struct Submission {
     pub reason: Option<String>,
     pub notify_session: String,
     pub notified_at: Option<f64>,
+    #[serde(default, skip_serializing)]
+    pub notify_attempts: u32,
+    #[serde(default, skip_serializing)]
+    pub notify_after: Option<f64>,
+    #[serde(default, skip_serializing)]
+    pub notify_abandoned_at: Option<f64>,
     pub interrupt_count: u32,
     pub submitted_at: f64,
     pub updated_at: f64,
     pub trace_id: Option<String>,
+}
+
+impl Submission {
+    /// Derive the explicit notification delivery state from persisted submission columns.
+    #[must_use]
+    pub fn notify_state(&self) -> NotifyState {
+        if let Some(notified_at) = self.notified_at {
+            NotifyState::Delivered { notified_at }
+        } else if let Some(abandoned_at) = self.notify_abandoned_at {
+            NotifyState::Abandoned {
+                attempts: self.notify_attempts,
+                abandoned_at,
+            }
+        } else if self.notify_attempts > 0 || self.notify_after.is_some() {
+            NotifyState::Backoff {
+                attempts: self.notify_attempts,
+                next_attempt_at: self.notify_after.unwrap_or(0.0),
+            }
+        } else {
+            NotifyState::Pending
+        }
+    }
 }
 
 /// One verification batch row.
@@ -1085,5 +1211,75 @@ mod placeholder_subject_tests {
         ] {
             assert!(!is_placeholder_subject(allowed), "{allowed:?} should pass");
         }
+    }
+
+    #[test]
+    fn notify_state_exponential_backoff_and_abandonment() {
+        use super::{MAX_NOTIFY_ATTEMPTS, NotifyState};
+
+        let mut state = NotifyState::Pending;
+        assert!(state.is_due(1000.0));
+
+        let expected_delays = [30.0, 60.0, 120.0, 300.0];
+        let mut now = 1000.0;
+        for (i, delay) in expected_delays.iter().enumerate() {
+            let attempt = u32::try_from(i + 1).unwrap_or(0);
+            state = state.transition(false, now);
+            assert_eq!(
+                state,
+                NotifyState::Backoff {
+                    attempts: attempt,
+                    next_attempt_at: now + delay,
+                }
+            );
+            assert!(!state.is_due(now + delay - 0.1));
+            assert!(state.is_due(now + delay));
+            now += delay;
+        }
+
+        // 5th failure exhausts MAX_NOTIFY_ATTEMPTS and abandons permanently.
+        state = state.transition(false, now);
+        assert_eq!(
+            state,
+            NotifyState::Abandoned {
+                attempts: MAX_NOTIFY_ATTEMPTS,
+                abandoned_at: now,
+            }
+        );
+        assert!(!state.is_due(now + 1_000_000.0));
+        // Further transitions are idempotent no-ops.
+        assert_eq!(state.transition(true, now + 10.0), state);
+
+        // Delivery on the final (5th) attempt transitions cleanly to Delivered.
+        let before_last = NotifyState::Backoff {
+            attempts: MAX_NOTIFY_ATTEMPTS - 1,
+            next_attempt_at: 2000.0,
+        };
+        assert_eq!(
+            before_last.transition(true, 2005.0),
+            NotifyState::Delivered {
+                notified_at: 2005.0
+            }
+        );
+    }
+
+    #[test]
+    fn wake_event_id_is_deterministic_and_repo_scoped() {
+        use std::path::Path;
+
+        use super::{SubmissionStatus, repo_notify_scope, wake_event_id};
+
+        let scope_a = repo_notify_scope("repo_alpha", Path::new("/w/repo_alpha/.land/queue.db"));
+        let scope_b = repo_notify_scope("repo_beta", Path::new("/w/repo_beta/.land/queue.db"));
+        let id_a1 = wake_event_id(&scope_a, 58, SubmissionStatus::Landed);
+        let id_a2 = wake_event_id(&scope_a, 58, SubmissionStatus::Landed);
+        let id_b = wake_event_id(&scope_b, 58, SubmissionStatus::Landed);
+        let id_a_rej = wake_event_id(&scope_a, 58, SubmissionStatus::Rejected);
+
+        assert_eq!(id_a1, id_a2);
+        assert_ne!(id_a1, id_b);
+        assert_ne!(id_a1, id_a_rej);
+        assert!(id_a1.starts_with("land:repo_alpha-"));
+        assert!(id_a1.ends_with(":58:landed"));
     }
 }

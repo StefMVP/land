@@ -15,8 +15,8 @@ use clap::{Parser, ValueEnum};
 use land_core::deploy::DeployEngine;
 use land_core::domain::{
     AssemblyReject, BatchAssembly, DeployEvent, DeployStatus, GateDecision, GatePhase, LandConfig,
-    PrePushGateMode, PriorityTier, ProofPublishOutcome, Result, StepEvent, Submission,
-    SubmissionStatus, VerifyAdapterKind,
+    MAX_NOTIFY_ATTEMPTS, NotifyState, PrePushGateMode, PriorityTier, ProofPublishOutcome, Result,
+    StepEvent, Submission, SubmissionStatus, VerifyAdapterKind, wake_event_id,
 };
 use land_core::engine::LandEngine;
 use land_core::ports::{
@@ -321,7 +321,7 @@ impl NotifierPort for &SimNotifier {
     fn clear_waiting(&self, _s: &str) -> bool {
         true
     }
-    fn notify_terminal(&self, sub: &Submission) -> NotificationResult {
+    fn notify_terminal(&self, _repo_scope: &str, sub: &Submission) -> NotificationResult {
         if let Ok(mut w) = self.wakes.lock() {
             *w.entry(sub.id).or_insert(0) += 1;
         }
@@ -337,6 +337,7 @@ impl NotifierPort for &SimNotifier {
 struct BusyNotifier {
     fail_remaining: Mutex<u32>,
     attempts: Mutex<BTreeMap<i64, u32>>,
+    event_ids: Mutex<BTreeMap<i64, Vec<String>>>,
 }
 impl NotifierPort for &BusyNotifier {
     fn set_waiting(&self, _s: &str, _id: i64) -> bool {
@@ -345,9 +346,14 @@ impl NotifierPort for &BusyNotifier {
     fn clear_waiting(&self, _s: &str) -> bool {
         true
     }
-    fn notify_terminal(&self, sub: &Submission) -> NotificationResult {
+    fn notify_terminal(&self, repo_scope: &str, sub: &Submission) -> NotificationResult {
         if let Ok(mut a) = self.attempts.lock() {
             *a.entry(sub.id).or_insert(0) += 1;
+        }
+        if let Ok(mut evs) = self.event_ids.lock() {
+            evs.entry(sub.id)
+                .or_default()
+                .push(wake_event_id(repo_scope, sub.id, sub.status));
         }
         let busy = self.fail_remaining.lock().is_ok_and(|mut left| {
             if *left > 0 {
@@ -522,8 +528,10 @@ fn run_lifecycle(seed: u64) -> u8 {
     0
 }
 
-/// A busy terminal must not cost a wake attempt on every daemon step: after a retryable
-/// failure the engine waits `NOTIFY_RETRY_BACKOFF_SECONDS`, then delivers exactly once.
+/// A busy terminal must not cost a wake attempt on every daemon tick: after a retryable
+/// failure the engine persists exponential backoff (`30s -> 60s -> 120s -> 300s`) across
+/// fresh `LandEngine` instances, reuses one deterministic repo-scoped `--event-id`, delivers
+/// once when the terminal clears, and abandons permanently after `MAX_NOTIFY_ATTEMPTS`.
 #[allow(clippy::too_many_lines)]
 fn run_wake_backoff(seed: u64) -> u8 {
     let mut rng = Rng::new(seed);
@@ -536,10 +544,12 @@ fn run_wake_backoff(seed: u64) -> u8 {
         bad_markers: BTreeSet::new(),
         runs: Mutex::new(0),
     };
-    let busy_rounds = 1 + u32::try_from(rng.range(3)).unwrap_or(0);
+    // 1..=4 busy rounds so the final attempt succeeds before MAX_NOTIFY_ATTEMPTS (5).
+    let busy_rounds = 1 + u32::try_from(rng.range(4)).unwrap_or(0);
     let notifier = BusyNotifier {
         fail_remaining: Mutex::new(busy_rounds),
         attempts: Mutex::new(BTreeMap::new()),
+        event_ids: Mutex::new(BTreeMap::new()),
     };
     let Ok(engine) = LandEngine::new(
         make_cfg(tmp.path(), 0.0),
@@ -573,52 +583,87 @@ fn run_wake_backoff(seed: u64) -> u8 {
         return 2;
     }
 
-    let attempts = |n: &BusyNotifier| {
+    let attempts = |n: &BusyNotifier, sub_id: i64| {
         n.attempts
             .lock()
-            .map_or(0, |a| a.get(&id).copied().unwrap_or(0))
+            .map_or(0, |a| a.get(&sub_id).copied().unwrap_or(0))
     };
-    // drain() runs many steps at one clock time; each step flushes wakes.
-    if attempts(&notifier) != 1 {
+    if attempts(&notifier, id) != 1 {
         return fail_invariant(
             "wake_backoff_limits_attempts",
             &format!(
                 "{} wake attempts during one drain (expected 1)",
-                attempts(&notifier)
+                attempts(&notifier, id)
             ),
         );
     }
     for round in 1..=busy_rounds {
-        // Many daemon ticks inside the backoff window: no new attempt.
-        let before = attempts(&notifier);
-        for _ in 0..20 {
-            clock.advance(2.0);
-            if engine.flush_notifications().is_err() {
+        let delay = NotifyState::backoff_seconds_for_attempt(round);
+        let before = attempts(&notifier, id);
+        let step_s = 2.0;
+        let mut elapsed = 0.0;
+        while elapsed + step_s < delay {
+            clock.advance(step_s);
+            elapsed += step_s;
+            let Ok(tick_engine) = LandEngine::new(
+                make_cfg(tmp.path(), 0.0),
+                &git,
+                &verifier,
+                SimPreSubmit,
+                SimSigner,
+                &notifier,
+                &clock,
+            ) else {
+                return 2;
+            };
+            if tick_engine.flush_notifications().is_err() {
                 return 2;
             }
         }
-        if attempts(&notifier) != before {
+        if attempts(&notifier, id) != before {
             return fail_invariant(
                 "wake_backoff_limits_attempts",
                 &format!(
-                    "round {round}: {} attempts inside the backoff window (expected {before})",
-                    attempts(&notifier)
+                    "round {round} (delay {delay}s): {} attempts inside backoff window (expected {before})",
+                    attempts(&notifier, id)
                 ),
             );
         }
-        clock.advance(land_core::engine::NOTIFY_RETRY_BACKOFF_SECONDS);
-        if engine.flush_notifications().is_err() {
+        // Advance just past the exponential backoff boundary.
+        clock.advance((delay - elapsed) + 0.5);
+        let Ok(tick_engine) = LandEngine::new(
+            make_cfg(tmp.path(), 0.0),
+            &git,
+            &verifier,
+            SimPreSubmit,
+            SimSigner,
+            &notifier,
+            &clock,
+        ) else {
             return 2;
+        };
+        if tick_engine.flush_notifications().is_err() {
+            return 2;
+        }
+        if attempts(&notifier, id) != before + 1 {
+            return fail_invariant(
+                "wake_retries_after_backoff",
+                &format!(
+                    "round {round}: expected {} attempts after {delay}s backoff, got {}",
+                    before + 1,
+                    attempts(&notifier, id)
+                ),
+            );
         }
     }
 
     let Ok(Some(sub)) = engine.db.get_submission(id) else {
         return 2;
     };
-    if sub.notified_at.is_none() {
+    if !matches!(sub.notify_state(), NotifyState::Delivered { .. }) || sub.notified_at.is_none() {
         return fail_invariant("wake_delivered_after_busy", "wake never marked delivered");
     }
-    let total = attempts(&notifier);
+    let total = attempts(&notifier, id);
     if total != busy_rounds + 1 {
         return fail_invariant(
             "wake_attempts_bounded",
@@ -628,6 +673,130 @@ fn run_wake_backoff(seed: u64) -> u8 {
             ),
         );
     }
+    let ev_ids = notifier
+        .event_ids
+        .lock()
+        .map(|m| m.get(&id).cloned().unwrap_or_default())
+        .unwrap_or_default();
+    let unique_ev_ids: BTreeSet<&String> = ev_ids.iter().collect();
+    if unique_ev_ids.len() != 1
+        || !ev_ids[0].starts_with("land:")
+        || !ev_ids[0].ends_with(":landed")
+    {
+        return fail_invariant(
+            "wake_event_id_deterministic",
+            &format!("expected 1 deterministic repo-scoped event_id, got {ev_ids:?}"),
+        );
+    }
+
+    // Second submission against a permanently dead transport: must cap at MAX_NOTIFY_ATTEMPTS
+    // and transition to Abandoned so it never retries again.
+    let dead_notifier = BusyNotifier {
+        fail_remaining: Mutex::new(100),
+        attempts: Mutex::new(BTreeMap::new()),
+        event_ids: Mutex::new(BTreeMap::new()),
+    };
+    let Ok(dead_engine) = LandEngine::new(
+        make_cfg(tmp.path(), 0.0),
+        &git,
+        &verifier,
+        SimPreSubmit,
+        SimSigner,
+        &dead_notifier,
+        &clock,
+    ) else {
+        return 2;
+    };
+    let sha2 = format!("dead-wake-{seed}");
+    let rf2 = format!("refs/land/sub/{sha2}");
+    git.add_ref(&rf2);
+    let Ok(id2) = dead_engine.db.enqueue(&EnqueueParams {
+        commit_sha: &sha2,
+        source_ref: &rf2,
+        agent: "sim",
+        title: &sha2,
+        proof_ref: "",
+        lane: "default",
+        priority: 0,
+        notify_session: "dead-session",
+        trace_id: None,
+        now: clock.now(),
+    }) else {
+        return 2;
+    };
+    if dead_engine.drain(10).is_err() {
+        return 2;
+    }
+    for round in 1..MAX_NOTIFY_ATTEMPTS {
+        clock.advance(NotifyState::backoff_seconds_for_attempt(round) + 1.0);
+        let Ok(tick_engine) = LandEngine::new(
+            make_cfg(tmp.path(), 0.0),
+            &git,
+            &verifier,
+            SimPreSubmit,
+            SimSigner,
+            &dead_notifier,
+            &clock,
+        ) else {
+            return 2;
+        };
+        if tick_engine.flush_notifications().is_err() {
+            return 2;
+        }
+    }
+    // Even after a long time and many flushes, abandoned wakes must never retry again.
+    for _ in 0..10 {
+        clock.advance(1000.0);
+        let Ok(tick_engine) = LandEngine::new(
+            make_cfg(tmp.path(), 0.0),
+            &git,
+            &verifier,
+            SimPreSubmit,
+            SimSigner,
+            &dead_notifier,
+            &clock,
+        ) else {
+            return 2;
+        };
+        if tick_engine.flush_notifications().is_err() {
+            return 2;
+        }
+    }
+    let Ok(Some(sub2)) = dead_engine.db.get_submission(id2) else {
+        return 2;
+    };
+    if !matches!(
+        sub2.notify_state(),
+        NotifyState::Abandoned { attempts, .. } if attempts == MAX_NOTIFY_ATTEMPTS
+    ) {
+        return fail_invariant(
+            "wake_abandoned_at_retry_cap",
+            &format!(
+                "expected Abandoned({MAX_NOTIFY_ATTEMPTS}), got {:?}",
+                sub2.notify_state()
+            ),
+        );
+    }
+    if attempts(&dead_notifier, id2) != MAX_NOTIFY_ATTEMPTS {
+        return fail_invariant(
+            "wake_retry_cap_enforced",
+            &format!(
+                "expected exactly {MAX_NOTIFY_ATTEMPTS} attempts before abandon, got {}",
+                attempts(&dead_notifier, id2)
+            ),
+        );
+    }
+    if dead_engine
+        .db
+        .pending_notifications()
+        .map_or(true, |p| !p.is_empty())
+    {
+        return fail_invariant(
+            "abandoned_not_pending",
+            "abandoned notification still returned by pending_notifications",
+        );
+    }
+
     emit(
         &json!({"event": "pass", "scenario": "wake-backoff", "seed": seed, "busy_rounds": busy_rounds}),
     );

@@ -211,7 +211,7 @@ pub struct NotificationResult {
 pub trait NotifierPort: Send + Sync {
     fn set_waiting(&self, session_id: &str, sub_id: i64) -> bool;
     fn clear_waiting(&self, session_id: &str) -> bool;
-    fn notify_terminal(&self, submission: &Submission) -> NotificationResult;
+    fn notify_terminal(&self, repo_scope: &str, submission: &Submission) -> NotificationResult;
 }
 
 /// Output of a deploy build step.
@@ -404,7 +404,7 @@ impl NotifierPort for NoopNotifier {
         false
     }
 
-    fn notify_terminal(&self, _submission: &Submission) -> NotificationResult {
+    fn notify_terminal(&self, _repo_scope: &str, _submission: &Submission) -> NotificationResult {
         NotificationResult {
             outcome: DeliveryOutcome::Delivered,
             detail: "noop".to_owned(),

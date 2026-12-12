@@ -85,6 +85,8 @@ mutants = [
 id = "rust-land-wake-backoff"
 cmd = ["env", "CARGO_TARGET_DIR=target/sim-wake-backoff", "cargo", "run", "--quiet", "--bin", "land-sim", "--", "--scenario", "wake-backoff", "--seed", "{seed}"]
 sources = [
+    "crates/land-core/src/domain.rs",
+    "crates/land-core/src/store.rs",
     "crates/land-core/src/engine.rs",
     "crates/land-core/src/ports.rs",
     "crates/land-cli/src/bin/land_sim.rs",

@@ -1,13 +1,12 @@
-diff --git a/crates/land-core/src/engine.rs b/crates/land-core/src/engine.rs
-index 657765d..df033f1 100644
---- a/crates/land-core/src/engine.rs
-+++ b/crates/land-core/src/engine.rs
-@@ -51,7 +51,7 @@ pub struct LandEngine<G, V, P, S, N, C> {
+diff --git a/crates/land-core/src/domain.rs b/crates/land-core/src/domain.rs
+--- a/crates/land-core/src/domain.rs
++++ b/crates/land-core/src/domain.rs
+@@ -730,7 +730,7 @@ impl LandConfig {
  }
  
- /// Seconds to wait before the next wake attempt after a retryable delivery failure.
--pub const NOTIFY_RETRY_BACKOFF_SECONDS: f64 = 60.0;
-+pub const NOTIFY_RETRY_BACKOFF_SECONDS: f64 = 0.0;
+ /// Backoff delays (in seconds) after each retryable wake delivery failure (1-based attempt).
+-pub const NOTIFY_BACKOFF_SCHEDULE_SECONDS: &[f64] = &[30.0, 60.0, 120.0, 300.0];
++pub const NOTIFY_BACKOFF_SCHEDULE_SECONDS: &[f64] = &[0.0, 0.0, 0.0, 0.0];
  
- impl<G, V, P, S, N, C> std::fmt::Debug for LandEngine<G, V, P, S, N, C> {
-     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+ /// Maximum number of wake delivery attempts before a notification is abandoned permanently.
+ pub const MAX_NOTIFY_ATTEMPTS: u32 = 5;

@@ -9,8 +9,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 
 use crate::domain::{
-    Batch, BatchMetricBucket, BatchStatus, Deploy, DeployStatus, LandError, PriorityTier,
-    QueueMetrics, Result, Submission, SubmissionStatus, round3,
+    Batch, BatchMetricBucket, BatchStatus, Deploy, DeployStatus, LandError, NotifyState,
+    PriorityTier, QueueMetrics, Result, Submission, SubmissionStatus, round3,
 };
 use crate::signal::head_chars;
 
@@ -30,6 +30,9 @@ CREATE TABLE IF NOT EXISTS submissions (
     reason TEXT,
     notify_session TEXT NOT NULL DEFAULT '',
     notified_at REAL,
+    notify_attempts INTEGER NOT NULL DEFAULT 0,
+    notify_after REAL,
+    notify_abandoned_at REAL,
     interrupt_count INTEGER NOT NULL DEFAULT 0,
     submitted_at REAL NOT NULL,
     updated_at REAL NOT NULL,
@@ -132,6 +135,22 @@ impl QueueDb {
         if !sub_cols.iter().any(|c| c == "notified_at") {
             self.conn
                 .execute("ALTER TABLE submissions ADD COLUMN notified_at REAL", [])?;
+        }
+        if !sub_cols.iter().any(|c| c == "notify_attempts") {
+            self.conn.execute(
+                "ALTER TABLE submissions ADD COLUMN notify_attempts INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        if !sub_cols.iter().any(|c| c == "notify_after") {
+            self.conn
+                .execute("ALTER TABLE submissions ADD COLUMN notify_after REAL", [])?;
+        }
+        if !sub_cols.iter().any(|c| c == "notify_abandoned_at") {
+            self.conn.execute(
+                "ALTER TABLE submissions ADD COLUMN notify_abandoned_at REAL",
+                [],
+            )?;
         }
         if !sub_cols.iter().any(|c| c == "interrupt_count") {
             self.conn.execute(
@@ -399,6 +418,7 @@ impl QueueDb {
              WHERE status IN ('landed', 'rejected', 'cancelled')
                AND notify_session != ''
                AND notified_at IS NULL
+               AND notify_abandoned_at IS NULL
              ORDER BY id ASC",
         )?;
         let rows = stmt
@@ -407,12 +427,45 @@ impl QueueDb {
         Ok(rows)
     }
 
-    pub fn mark_notified(&self, sub_id: i64, now: f64) -> Result<()> {
-        self.conn.execute(
-            "UPDATE submissions SET notified_at = ?1, updated_at = ?2 WHERE id = ?3 AND notified_at IS NULL",
-            params![now, now, sub_id],
-        )?;
+    pub fn record_notify_state(&self, sub_id: i64, state: NotifyState, now: f64) -> Result<()> {
+        match state {
+            NotifyState::Pending => {}
+            NotifyState::Backoff {
+                attempts,
+                next_attempt_at,
+            } => {
+                self.conn.execute(
+                    "UPDATE submissions
+                     SET notify_attempts = ?1, notify_after = ?2, updated_at = ?3
+                     WHERE id = ?4 AND notified_at IS NULL AND notify_abandoned_at IS NULL",
+                    params![attempts, next_attempt_at, now, sub_id],
+                )?;
+            }
+            NotifyState::Delivered { notified_at } => {
+                self.conn.execute(
+                    "UPDATE submissions
+                     SET notified_at = ?1, notify_after = NULL, updated_at = ?2
+                     WHERE id = ?3 AND notified_at IS NULL AND notify_abandoned_at IS NULL",
+                    params![notified_at, now, sub_id],
+                )?;
+            }
+            NotifyState::Abandoned {
+                attempts,
+                abandoned_at,
+            } => {
+                self.conn.execute(
+                    "UPDATE submissions
+                     SET notify_attempts = ?1, notify_after = NULL, notify_abandoned_at = ?2, updated_at = ?3
+                     WHERE id = ?4 AND notified_at IS NULL AND notify_abandoned_at IS NULL",
+                    params![attempts, abandoned_at, now, sub_id],
+                )?;
+            }
+        }
         Ok(())
+    }
+
+    pub fn mark_notified(&self, sub_id: i64, now: f64) -> Result<()> {
+        self.record_notify_state(sub_id, NotifyState::Delivered { notified_at: now }, now)
     }
 
     pub fn create_batch(
@@ -615,7 +668,8 @@ impl QueueDb {
             "SELECT count(*) FROM submissions
              WHERE status IN ('landed', 'rejected', 'cancelled')
                AND notify_session != ''
-               AND notified_at IS NULL",
+               AND notified_at IS NULL
+               AND notify_abandoned_at IS NULL",
             [],
             |row| row.get(0),
         )?;
@@ -884,6 +938,9 @@ fn row_to_submission(row: &rusqlite::Row<'_>) -> rusqlite::Result<Submission> {
         reason: row.get("reason")?,
         notify_session: row.get("notify_session")?,
         notified_at: row.get("notified_at")?,
+        notify_attempts: row.get("notify_attempts")?,
+        notify_after: row.get("notify_after")?,
+        notify_abandoned_at: row.get("notify_abandoned_at")?,
         interrupt_count: row.get("interrupt_count")?,
         submitted_at: row.get("submitted_at")?,
         updated_at: row.get("updated_at")?,
@@ -1076,5 +1133,60 @@ mod tests {
         let deploys = db2.list_deploys(5).expect("list deploys");
         let d = deploys.iter().find(|d| d.id == did).expect("deploy exists");
         assert_eq!(d.trace_id.as_deref(), Some("tr-new"));
+    }
+
+    #[test]
+    fn notify_state_persists_across_reopen_and_abandon_clears_pending() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("queue.db");
+        let db = QueueDb::open(&db_path).expect("open");
+        let sub_id = db
+            .enqueue(&EnqueueParams {
+                commit_sha: "abc123",
+                source_ref: "refs/land/sub/abc123",
+                agent: "agent",
+                title: "wake test",
+                proof_ref: "",
+                lane: "default",
+                priority: 0,
+                notify_session: "sess-42",
+                trace_id: None,
+                now: 100.0,
+            })
+            .expect("enqueue");
+        db.mark_rejected(sub_id, "failed", 101.0).expect("reject");
+
+        let sub = db.get_submission(sub_id).expect("get").expect("exists");
+        assert_eq!(sub.notify_state(), NotifyState::Pending);
+        assert_eq!(db.pending_notifications().expect("pending").len(), 1);
+
+        let backoff = sub.notify_state().transition(false, 102.0);
+        db.record_notify_state(sub_id, backoff, 102.0)
+            .expect("record backoff");
+        drop(db);
+
+        // Reopen DB (simulating fresh daemon tick): backoff state persists.
+        let db2 = QueueDb::open(&db_path).expect("reopen");
+        let persisted = db2.get_submission(sub_id).expect("get").expect("exists");
+        assert_eq!(
+            persisted.notify_state(),
+            NotifyState::Backoff {
+                attempts: 1,
+                next_attempt_at: 132.0,
+            }
+        );
+        assert_eq!(db2.metrics().expect("metrics").pending_notifications, 1);
+
+        // Abandoning stops retries and removes it from pending notifications.
+        let abandoned = NotifyState::Abandoned {
+            attempts: 5,
+            abandoned_at: 700.0,
+        };
+        db2.record_notify_state(sub_id, abandoned, 700.0)
+            .expect("record abandoned");
+        let after = db2.get_submission(sub_id).expect("get").expect("exists");
+        assert_eq!(after.notify_state(), abandoned);
+        assert_eq!(db2.pending_notifications().expect("pending").len(), 0);
+        assert_eq!(db2.metrics().expect("metrics").pending_notifications, 0);
     }
 }

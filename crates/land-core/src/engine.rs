@@ -2,14 +2,15 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Instant;
 
 use serde_json::json;
 
 use crate::domain::{
-    BatchAssembly, BatchStatus, BisectMode, LandConfig, LandError, PipelineMode, PrePushGateMode,
-    Result, StepEvent, Submission, is_placeholder_subject, join_trace_ids, round3, tier_cap,
+    BatchAssembly, BatchStatus, BisectMode, LandConfig, LandError, NotifyState, PipelineMode,
+    PrePushGateMode, Result, StepEvent, Submission, is_placeholder_subject, join_trace_ids,
+    repo_notify_scope, round3, tier_cap,
 };
 use crate::ports::{
     ClockPort, GitPort, NoopPrePushGate, NotifierPort, PrePushGatePort, PrePushGateRequest,
@@ -47,13 +48,7 @@ pub struct LandEngine<G, V, P, S, N, C> {
     pub pre_push_gate: Arc<dyn PrePushGatePort>,
     pub key_path: PathBuf,
     pub pub_key_path: PathBuf,
-    /// Earliest clock time for the next wake attempt per submission after a retryable
-    /// failure. Keeps a busy terminal from costing a transport timeout on every step.
-    notify_retry_after: Mutex<BTreeMap<i64, f64>>,
 }
-
-/// Seconds to wait before the next wake attempt after a retryable delivery failure.
-pub const NOTIFY_RETRY_BACKOFF_SECONDS: f64 = 60.0;
 
 impl<G, V, P, S, N, C> std::fmt::Debug for LandEngine<G, V, P, S, N, C> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -97,7 +92,6 @@ where
             pre_push_gate: Arc::new(NoopPrePushGate),
             key_path,
             pub_key_path,
-            notify_retry_after: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -169,28 +163,25 @@ where
         }
     }
 
+    fn notify_repo_scope(&self) -> String {
+        repo_notify_scope(&self.repo_name(), &self.config.db_path)
+    }
+
     /// Deliver idempotent terminal wakes for landed/rejected/cancelled submissions.
     pub fn flush_notifications(&self) -> Result<usize> {
         let mut delivered = 0usize;
+        let repo_scope = self.notify_repo_scope();
         for sub in self.db.pending_notifications()? {
             let now = self.clock.now();
-            let due = self
-                .notify_retry_after
-                .lock()
-                .map_or(true, |m| m.get(&sub.id).is_none_or(|at| now >= *at));
-            if !due {
+            let state = sub.notify_state();
+            if !state.is_due(now) {
                 continue;
             }
-            let res = self.notifier.notify_terminal(&sub);
-            if let Ok(mut m) = self.notify_retry_after.lock() {
-                if res.outcome.should_mark_notified() {
-                    m.remove(&sub.id);
-                } else {
-                    m.insert(sub.id, self.clock.now() + NOTIFY_RETRY_BACKOFF_SECONDS);
-                }
-            }
-            if res.outcome.should_mark_notified() {
-                self.db.mark_notified(sub.id, self.clock.now())?;
+            let res = self.notifier.notify_terminal(&repo_scope, &sub);
+            let finished_at = self.clock.now();
+            let next = state.transition(res.outcome.should_mark_notified(), finished_at);
+            self.db.record_notify_state(sub.id, next, finished_at)?;
+            if matches!(next, NotifyState::Delivered { .. }) {
                 delivered += 1;
             }
         }
