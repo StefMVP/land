@@ -367,6 +367,18 @@ pub enum ProofPublishOutcome {
     Failed { detail: String },
 }
 
+/// Execution location for `BuilderSpec::CargoRelease`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CargoBuildMode {
+    /// Compile the release binary on the local host.
+    #[default]
+    Local,
+    /// Offload release compilation to a primary remote Fleet host,
+    /// falling back to local compilation only when no remote host is available.
+    Fleet,
+}
+
 /// Tagged builder configuration for a deploy environment.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -391,6 +403,10 @@ pub enum BuilderSpec {
         target_dir: Option<PathBuf>,
         #[serde(default = "default_build_timeout")]
         timeout_seconds: f64,
+        #[serde(default)]
+        build_mode: CargoBuildMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        build_backend: Option<String>,
     },
     /// No build step (for promote-only environments reusing an upstream manifest).
     None,

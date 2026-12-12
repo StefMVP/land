@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use land_core::domain::{LandError, Result, SystemdScope};
+use land_core::domain::{CargoBuildMode, LandError, Result, SystemdScope};
 use land_core::ports::{BuildResult, BuilderPort, ReleaseResult, ReleaserPort};
 use land_core::signal::{format_deploy_failure_summary, tail_chars};
 use serde_json::{Value, json};
@@ -124,6 +124,12 @@ impl Drop for MirrorWorktreeGuard {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ResolvedCargoBuildTarget {
+    Local,
+    RemoteSsh(String),
+}
+
 /// Builds a Cargo release binary from an isolated commit checkout in the mirror, stashes an
 /// immutable copy under `<state_dir>/artifacts/` (preserving rollback artifacts), and runs
 /// optional preflight checks before returning `DEPLOY_MANIFEST`.
@@ -136,6 +142,8 @@ pub struct CargoReleaseBuilder {
     preflight_cmd: Option<String>,
     target_dir: Option<PathBuf>,
     timeout: Duration,
+    build_mode: CargoBuildMode,
+    build_backend: Option<String>,
 }
 
 impl CargoReleaseBuilder {
@@ -162,13 +170,307 @@ impl CargoReleaseBuilder {
             preflight_cmd,
             target_dir,
             timeout: Duration::from_secs_f64(secs),
+            build_mode: CargoBuildMode::Local,
+            build_backend: None,
         }
     }
-}
 
-impl BuilderPort for CargoReleaseBuilder {
+    /// Configures whether release compilation runs locally or offloads to a primary remote Fleet host.
+    #[must_use]
+    pub fn with_build_mode(
+        mut self,
+        build_mode: CargoBuildMode,
+        build_backend: Option<String>,
+    ) -> Self {
+        self.build_mode = build_mode;
+        self.build_backend = build_backend;
+        self
+    }
+
+    fn resolve_build_target(&self) -> ResolvedCargoBuildTarget {
+        match self.build_mode {
+            CargoBuildMode::Local => ResolvedCargoBuildTarget::Local,
+            CargoBuildMode::Fleet => {
+                let local_name = local_hostname();
+                if let Some(explicit) = self
+                    .build_backend
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if !is_local_host(explicit, &local_name) && explicit != "local" {
+                        return ResolvedCargoBuildTarget::RemoteSsh(explicit.to_owned());
+                    }
+                    return ResolvedCargoBuildTarget::Local;
+                }
+                if let Ok(out) = Command::new("fleet")
+                    .args([
+                        "route",
+                        "--cpus",
+                        "6",
+                        "--memory-mb",
+                        "12288",
+                        "--hosts-only",
+                        "--exclude",
+                        "local",
+                    ])
+                    .output()
+                    && out.status.success()
+                {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    if let Some(host) = stdout
+                        .lines()
+                        .map(str::trim)
+                        .find(|line| !line.is_empty() && !is_local_host(line, &local_name))
+                    {
+                        return ResolvedCargoBuildTarget::RemoteSsh(host.to_owned());
+                    }
+                }
+                ResolvedCargoBuildTarget::Local
+            }
+        }
+    }
+
+    fn cargo_build_flags(&self) -> String {
+        let mut flags = format!("--release --bin {}", shell_quote(&self.binary));
+        if let Some(pkg) = self
+            .package
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let _ = write!(flags, " -p {}", shell_quote(pkg));
+        }
+        if !self.features.is_empty() {
+            let joined = self.features.join(",");
+            let _ = write!(flags, " --features {}", shell_quote(&joined));
+        }
+        flags
+    }
+
+    fn stash_and_preflight(
+        &self,
+        built_bin: &Path,
+        commit_sha: &str,
+        build_host: Option<&str>,
+        trace_id: Option<&str>,
+        mut combined: String,
+    ) -> Result<BuildResult> {
+        let sha256 = sha256_file(built_bin)?;
+        let short_sha: String = commit_sha.chars().take(12).collect();
+        let short_hash: String = sha256.chars().take(16).collect();
+        let artifacts_dir = self.state_dir.join("artifacts");
+        fs::create_dir_all(&artifacts_dir)?;
+        let artifact_path = artifacts_dir.join(format!("{}-{short_sha}-{short_hash}", self.binary));
+        let tmp_artifact = artifacts_dir.join(format!(
+            "{}-{short_sha}-{short_hash}.{}.tmp",
+            self.binary,
+            std::process::id()
+        ));
+        fs::copy(built_bin, &tmp_artifact)?;
+        let mut perms = fs::metadata(&tmp_artifact)?.permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&tmp_artifact, perms)?;
+        fs::rename(&tmp_artifact, &artifact_path)?;
+
+        if let Some(preflight) = self
+            .preflight_cmd
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let cmd = preflight
+                .replace("{bin}", &shell_quote(&artifact_path.to_string_lossy()))
+                .replace("{sha}", commit_sha);
+            let (p_rc, p_out, p_err, _) =
+                run_with_timeout(&cmd, Duration::from_secs(60), None, trace_id, &[])?;
+            let _ = write!(combined, "\n--- preflight ---\n{p_out}\n{p_err}");
+            if p_rc != 0 {
+                return Ok(BuildResult {
+                    ok: false,
+                    manifest: None,
+                    output: format_deploy_failure_summary(combined.trim(), 4000),
+                });
+            }
+        }
+
+        let mut manifest = json!({
+            "commit_sha": commit_sha,
+            "binary": self.binary,
+            "binary_path": artifact_path,
+            "sha256": sha256,
+            "features": self.features,
+        });
+        if let Some(host) = build_host
+            && let Some(obj) = manifest.as_object_mut()
+        {
+            obj.insert("build_host".to_owned(), json!(host));
+        }
+        Ok(BuildResult {
+            ok: true,
+            manifest: Some(manifest),
+            output: tail_chars(combined.trim(), 4000).to_owned(),
+        })
+    }
+
     #[allow(clippy::too_many_lines)]
-    fn build(
+    fn build_remote_ssh(
+        &self,
+        host: &str,
+        mirror: &Path,
+        commit_sha: &str,
+        trace_id: Option<&str>,
+    ) -> Result<BuildResult> {
+        let bin_q = shell_quote(&self.binary);
+        let init_script = format!(
+            "set -eu; STATE=\"$HOME/.cache/land-deploy/\"{bin_q}; \
+             mkdir -p \"$STATE/target\" \"$STATE/worktrees\"; \
+             if [ ! -d \"$STATE/mirror.git/objects\" ]; then git init --bare -q \"$STATE/mirror.git\"; fi; \
+             printf '%s\\n' \"$HOME\""
+        );
+        let init_out = Command::new("ssh")
+            .args([
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=8",
+                host,
+                "sh",
+                "-c",
+                &init_script,
+            ])
+            .output()?;
+        if !init_out.status.success() {
+            let err = String::from_utf8_lossy(&init_out.stderr);
+            return Ok(BuildResult {
+                ok: false,
+                manifest: None,
+                output: format_deploy_failure_summary(
+                    &format!("remote deploy mirror init on {host} failed: {err}"),
+                    4000,
+                ),
+            });
+        }
+        let remote_home = String::from_utf8_lossy(&init_out.stdout)
+            .lines()
+            .last()
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_owned();
+        if remote_home.is_empty() || !remote_home.starts_with('/') {
+            return Ok(BuildResult {
+                ok: false,
+                manifest: None,
+                output: format_deploy_failure_summary(
+                    &format!("remote host {host} returned invalid $HOME: '{remote_home}'"),
+                    4000,
+                ),
+            });
+        }
+
+        let remote_url = format!(
+            "ssh://{host}{remote_home}/.cache/land-deploy/{}/mirror.git",
+            self.binary
+        );
+        let refspec = format!("{commit_sha}:refs/land/deploy/{commit_sha}");
+        let push_out = Command::new("git")
+            .arg("-C")
+            .arg(mirror)
+            .args([
+                "push",
+                "--no-verify",
+                "--force",
+                "-q",
+                &remote_url,
+                &refspec,
+            ])
+            .env(
+                "GIT_SSH_COMMAND",
+                "ssh -o BatchMode=yes -o ConnectTimeout=8",
+            )
+            .output()?;
+        if !push_out.status.success() {
+            let err = String::from_utf8_lossy(&push_out.stderr);
+            return Ok(BuildResult {
+                ok: false,
+                manifest: None,
+                output: format_deploy_failure_summary(
+                    &format!("git push to {host} mirror failed: {err}"),
+                    4000,
+                ),
+            });
+        }
+
+        let flags = self.cargo_build_flags();
+        let sha_q = shell_quote(commit_sha);
+        let remote_build_script = format!(
+            "set -euo pipefail; \
+             export PATH=\"$HOME/.local/share/mise/shims:$HOME/.cargo/bin:$HOME/.local/bin:$PATH\"; \
+             STATE=\"$HOME/.cache/land-deploy/\"{bin_q}; \
+             mkdir -p \"$STATE/target\" \"$STATE/worktrees\"; \
+             exec 9>\"$STATE/build.lock\"; flock -w 300 9; \
+             WT=\"$(mktemp -d \"$STATE/worktrees/wt.XXXXXX\")\"; \
+             cleanup() {{ git -C \"$STATE/mirror.git\" worktree remove --force \"$WT\" >/dev/null 2>&1 || true; rm -rf \"$WT\" 2>/dev/null || true; }}; \
+             trap cleanup EXIT; \
+             git -C \"$STATE/mirror.git\" worktree prune >/dev/null 2>&1 || true; \
+             git -C \"$STATE/mirror.git\" worktree add --quiet --detach \"$WT\" {sha_q}; \
+             cd \"$WT\"; \
+             CARGO_TARGET_DIR=\"$STATE/target\" cargo build {flags}"
+        );
+        let ssh_cmd = format!(
+            "ssh -o BatchMode=yes -o ConnectTimeout=8 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 {} bash -lc {}",
+            shell_quote(host),
+            shell_quote(&remote_build_script)
+        );
+        let (rc, stdout, stderr, _) =
+            run_with_timeout(&ssh_cmd, self.timeout, None, trace_id, &[])?;
+        let combined =
+            format!("[land-deploy] remote cargo_release build on {host}\n{stdout}\n{stderr}");
+        if rc != 0 {
+            return Ok(BuildResult {
+                ok: false,
+                manifest: None,
+                output: format_deploy_failure_summary(combined.trim(), 4000),
+            });
+        }
+
+        let staging_dir = self.state_dir.join("worktrees");
+        fs::create_dir_all(&staging_dir)?;
+        let tmp_pull = tempfile::Builder::new()
+            .prefix("deploy-pull-")
+            .tempdir_in(&staging_dir)?;
+        let pulled_bin = tmp_pull.path().join(&self.binary);
+        let remote_bin = format!(
+            "{host}:{remote_home}/.cache/land-deploy/{}/target/release/{}",
+            self.binary, self.binary
+        );
+        let scp_out = Command::new("scp")
+            .args([
+                "-q",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=8",
+                &remote_bin,
+            ])
+            .arg(&pulled_bin)
+            .output()?;
+        if !scp_out.status.success() || !pulled_bin.is_file() {
+            let err = String::from_utf8_lossy(&scp_out.stderr);
+            return Ok(BuildResult {
+                ok: false,
+                manifest: None,
+                output: format_deploy_failure_summary(
+                    &format!("failed to copy built binary from {remote_bin}: {err}"),
+                    4000,
+                ),
+            });
+        }
+
+        self.stash_and_preflight(&pulled_bin, commit_sha, Some(host), trace_id, combined)
+    }
+
+    fn build_local(
         &self,
         mirror: &Path,
         commit_sha: &str,
@@ -210,23 +512,11 @@ impl BuilderPort for CargoReleaseBuilder {
             .unwrap_or_else(|| self.state_dir.join("deploy-target"));
         fs::create_dir_all(&target_dir)?;
 
-        let mut cargo_cmd = format!(
-            "cd {} && cargo build --release --bin {}",
+        let cargo_cmd = format!(
+            "cd {} && cargo build {}",
             shell_quote(&wt_path.to_string_lossy()),
-            shell_quote(&self.binary)
+            self.cargo_build_flags(),
         );
-        if let Some(pkg) = self
-            .package
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let _ = write!(cargo_cmd, " -p {}", shell_quote(pkg));
-        }
-        if !self.features.is_empty() {
-            let joined = self.features.join(",");
-            let _ = write!(cargo_cmd, " --features {}", shell_quote(&joined));
-        }
 
         let target_s = target_dir.to_string_lossy().into_owned();
         let (rc, stdout, stderr, _) = run_with_timeout(
@@ -236,7 +526,7 @@ impl BuilderPort for CargoReleaseBuilder {
             trace_id,
             &[("CARGO_TARGET_DIR", &target_s)],
         )?;
-        let mut combined = format!("{stdout}\n{stderr}");
+        let combined = format!("{stdout}\n{stderr}");
         if rc != 0 {
             return Ok(BuildResult {
                 ok: false,
@@ -257,56 +547,23 @@ impl BuilderPort for CargoReleaseBuilder {
             });
         }
 
-        let sha256 = sha256_file(&built_bin)?;
-        let short_sha: String = commit_sha.chars().take(12).collect();
-        let short_hash: String = sha256.chars().take(16).collect();
-        let artifacts_dir = self.state_dir.join("artifacts");
-        fs::create_dir_all(&artifacts_dir)?;
-        let artifact_path = artifacts_dir.join(format!("{}-{short_sha}-{short_hash}", self.binary));
-        let tmp_artifact = artifacts_dir.join(format!(
-            "{}-{short_sha}-{short_hash}.{}.tmp",
-            self.binary,
-            std::process::id()
-        ));
-        fs::copy(&built_bin, &tmp_artifact)?;
-        let mut perms = fs::metadata(&tmp_artifact)?.permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&tmp_artifact, perms)?;
-        fs::rename(&tmp_artifact, &artifact_path)?;
+        self.stash_and_preflight(&built_bin, commit_sha, None, trace_id, combined)
+    }
+}
 
-        if let Some(preflight) = self
-            .preflight_cmd
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let cmd = preflight
-                .replace("{bin}", &shell_quote(&artifact_path.to_string_lossy()))
-                .replace("{sha}", commit_sha);
-            let (p_rc, p_out, p_err, _) =
-                run_with_timeout(&cmd, Duration::from_secs(60), None, trace_id, &[])?;
-            let _ = write!(combined, "\n--- preflight ---\n{p_out}\n{p_err}");
-            if p_rc != 0 {
-                return Ok(BuildResult {
-                    ok: false,
-                    manifest: None,
-                    output: format_deploy_failure_summary(combined.trim(), 4000),
-                });
+impl BuilderPort for CargoReleaseBuilder {
+    fn build(
+        &self,
+        mirror: &Path,
+        commit_sha: &str,
+        trace_id: Option<&str>,
+    ) -> Result<BuildResult> {
+        match self.resolve_build_target() {
+            ResolvedCargoBuildTarget::Local => self.build_local(mirror, commit_sha, trace_id),
+            ResolvedCargoBuildTarget::RemoteSsh(host) => {
+                self.build_remote_ssh(&host, mirror, commit_sha, trace_id)
             }
         }
-
-        let manifest = json!({
-            "commit_sha": commit_sha,
-            "binary": self.binary,
-            "binary_path": artifact_path,
-            "sha256": sha256,
-            "features": self.features,
-        });
-        Ok(BuildResult {
-            ok: true,
-            manifest: Some(manifest),
-            output: tail_chars(combined.trim(), 4000).to_owned(),
-        })
     }
 }
 
@@ -751,5 +1008,45 @@ impl ReleaserPort for SystemdBinaryReleaser {
             }),
             output: tail_chars(logs.trim(), 4000).to_owned(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_build_target_respects_explicit_mode_and_backend() {
+        let base = CargoReleaseBuilder::new(
+            PathBuf::from("/tmp/land-test"),
+            "app".to_owned(),
+            None,
+            vec!["extra".to_owned()],
+            None,
+            None,
+            60.0,
+        );
+        assert_eq!(base.resolve_build_target(), ResolvedCargoBuildTarget::Local);
+
+        let remote = base
+            .clone()
+            .with_build_mode(CargoBuildMode::Fleet, Some("worker-2".to_owned()));
+        assert_eq!(
+            remote.resolve_build_target(),
+            ResolvedCargoBuildTarget::RemoteSsh("worker-2".to_owned())
+        );
+
+        let local_override = base
+            .clone()
+            .with_build_mode(CargoBuildMode::Fleet, Some("localhost".to_owned()));
+        assert_eq!(
+            local_override.resolve_build_target(),
+            ResolvedCargoBuildTarget::Local
+        );
+
+        assert_eq!(
+            remote.cargo_build_flags(),
+            "--release --bin 'app' --features 'extra'"
+        );
     }
 }

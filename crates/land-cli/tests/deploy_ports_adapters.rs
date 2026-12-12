@@ -20,7 +20,7 @@ use land_adapters::deploy_binary::{CargoReleaseBuilder, SystemdBinaryReleaser, s
 use land_adapters::deploy_lock::FileDeployLockAdapter;
 use land_adapters::deploy_ssh_manifest::SshManifestReleaser;
 use land_core::domain::{
-    BuilderSpec, DeployEnvConfig, DeployLockSpec, GatePhase, GateSpec, LandConfig,
+    BuilderSpec, CargoBuildMode, DeployEnvConfig, DeployLockSpec, GatePhase, GateSpec, LandConfig,
     ProofPublisherSpec, ReleaserSpec, SshTransport, SystemdScope,
 };
 use land_core::ports::{BuilderPort, DeployLockPort, LockAcquireOutcome, ReleaserPort};
@@ -852,5 +852,73 @@ fn cargo_release_builder_builds_from_mirror_stashes_immutable_artifact_and_runs_
     assert!(art_path.starts_with(state_dir.join("artifacts")));
     let disk_hash = sha256_file(&art_path)?;
     assert_eq!(manifest["sha256"], disk_hash);
+    Ok(())
+}
+
+#[test]
+fn cargo_release_fleet_mode_roundtrips_config_and_falls_back_cleanly_to_local_when_pinned_local()
+-> TestResult {
+    let raw = r#"{
+        "kind": "cargo_release",
+        "binary": "app",
+        "features": ["extra"],
+        "build_mode": "fleet",
+        "build_backend": "worker-2"
+    }"#;
+    let parsed: BuilderSpec = serde_json::from_str(raw)?;
+    match parsed {
+        BuilderSpec::CargoRelease {
+            binary,
+            build_mode,
+            build_backend,
+            ..
+        } => {
+            assert_eq!(binary, "app");
+            assert_eq!(build_mode, CargoBuildMode::Fleet);
+            assert_eq!(build_backend.as_deref(), Some("worker-2"));
+        }
+        other => return Err(format!("unexpected builder spec: {other:?}").into()),
+    }
+
+    // Legacy configs omitting build_mode default cleanly to CargoBuildMode::Local.
+    let legacy: BuilderSpec = serde_json::from_str(r#"{"kind":"cargo_release","binary":"land"}"#)?;
+    assert!(matches!(
+        legacy,
+        BuilderSpec::CargoRelease {
+            build_mode: CargoBuildMode::Local,
+            build_backend: None,
+            ..
+        }
+    ));
+
+    // Explicit local backend under Fleet mode compiles locally from the real mirror without SSH.
+    let tmp = tempfile::tempdir()?;
+    let (origin, wt) = setup_git_pair(tmp.path(), "mini-fleet-fallback")?;
+    std::fs::write(
+        wt.join("Cargo.toml"),
+        "[package]\nname = \"minifleet\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )?;
+    std::fs::create_dir_all(wt.join("src"))?;
+    std::fs::write(wt.join("src/main.rs"), "fn main() { println!(\"ok\"); }\n")?;
+    run_git(&wt, &["add", "Cargo.toml", "src/main.rs"])?;
+    run_git(&wt, &["commit", "-m", "init"])?;
+    run_git(&wt, &["push", "origin", "main"])?;
+    let sha = run_git(&wt, &["rev-parse", "HEAD"])?;
+
+    let state_dir = tmp.path().join("state");
+    let builder = CargoReleaseBuilder::new(
+        state_dir,
+        "minifleet".to_owned(),
+        None,
+        Vec::new(),
+        None,
+        None,
+        120.0,
+    )
+    .with_build_mode(CargoBuildMode::Fleet, Some("local".to_owned()));
+    let res = builder.build(&origin, &sha, None)?;
+    assert!(res.ok, "local fallback build failed: {}", res.output);
+    let manifest = res.manifest.ok_or("missing manifest")?;
+    assert!(manifest.get("build_host").is_none());
     Ok(())
 }

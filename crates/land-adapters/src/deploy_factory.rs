@@ -154,15 +154,20 @@ pub fn build_deploy_engine(
             preflight_cmd,
             target_dir,
             timeout_seconds,
-        } => DynamicBuilder::CargoRelease(CargoReleaseBuilder::new(
-            state_dir.to_path_buf(),
-            binary.clone(),
-            package.clone(),
-            features.clone(),
-            preflight_cmd.clone(),
-            target_dir.clone(),
-            *timeout_seconds,
-        )),
+            build_mode,
+            build_backend,
+        } => DynamicBuilder::CargoRelease(
+            CargoReleaseBuilder::new(
+                state_dir.to_path_buf(),
+                binary.clone(),
+                package.clone(),
+                features.clone(),
+                preflight_cmd.clone(),
+                target_dir.clone(),
+                *timeout_seconds,
+            )
+            .with_build_mode(*build_mode, build_backend.clone()),
+        ),
         BuilderSpec::None => DynamicBuilder::None,
     };
     let releaser = build_releaser(&env_cfg.releaser);
