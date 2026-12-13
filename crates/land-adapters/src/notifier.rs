@@ -37,6 +37,53 @@ const NOTIFY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Exit code for a transport call that hit [`NOTIFY_TIMEOUT`] (same as coreutils `timeout`).
 const TIMED_OUT: i32 = 124;
 
+/// Exit code returned by `fleet signal` (`EX_TEMPFAIL`) when an identical `--event-id` is
+/// still in-flight or failed in `fleet.db` and must be retried rather than marked delivered.
+const SIGNAL_IN_FLIGHT: i32 = 75;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WaitLabelOwnership {
+    MatchesOwn,
+    OwnedByOther,
+    AbsentOrUnknown,
+}
+
+fn inspect_wait_label_ownership(raw_get_json: &str, sub_id: i64) -> WaitLabelOwnership {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_get_json) else {
+        return WaitLabelOwnership::AbsentOrUnknown;
+    };
+    let Some(waiting) = val
+        .get("labels")
+        .and_then(|l| l.get("waiting"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return WaitLabelOwnership::AbsentOrUnknown;
+    };
+    let expected = format!("land:{sub_id}");
+    if waiting == expected {
+        WaitLabelOwnership::MatchesOwn
+    } else {
+        WaitLabelOwnership::OwnedByOther
+    }
+}
+
+fn clear_waiting_if_owned(hc_path: &Path, session: &str, sub_id: i64, timeout: Duration) -> bool {
+    let (get_rc, get_out) = run_path_with_timeout(hc_path, &["get", session, "--json"], timeout);
+    if get_rc != 0 {
+        return false;
+    }
+    match inspect_wait_label_ownership(&get_out, sub_id) {
+        WaitLabelOwnership::MatchesOwn => {
+            let (rc, _) = run_path_with_timeout(hc_path, &["label", session, "waiting="], timeout);
+            rc == 0
+        }
+        WaitLabelOwnership::OwnedByOther => false,
+        WaitLabelOwnership::AbsentOrUnknown => true,
+    }
+}
+
 fn run_cmd(bin: &str, args: &[&str]) -> (i32, String) {
     let Some(path) = which_bin(bin) else {
         return (127, format!("{bin} not found"));
@@ -141,7 +188,7 @@ impl CompositeNotifier {
         };
 
         if let Some(hc_path) = hc_bin {
-            let _ = run_path_with_timeout(hc_path, &["label", session, "waiting="], timeout);
+            let _ = clear_waiting_if_owned(hc_path, session, submission.id, timeout);
         }
 
         if let Some(fleet_path) = fleet_bin {
@@ -173,10 +220,10 @@ impl CompositeNotifier {
                     detail: out,
                 };
             }
-            if rc == TIMED_OUT {
-                // `fleet signal` may have reached the terminal: return RetryableFailure so the
-                // engine backs off and reuses the same `--event-id` instead of sending a second
-                // wake through `hc send`.
+            if rc == TIMED_OUT || rc == SIGNAL_IN_FLIGHT {
+                // `fleet signal` either timed out or reported an active in-flight claim (`75`):
+                // return RetryableFailure so the engine backs off and reuses the same `--event-id`
+                // instead of marking Delivered or sending a duplicate wake through `hc send`.
                 return NotificationResult {
                     outcome: DeliveryOutcome::RetryableFailure,
                     detail: out,
@@ -220,13 +267,12 @@ impl NotifierPort for CompositeNotifier {
         rc == 0
     }
 
-    fn clear_waiting(&self, session_id: &str) -> bool {
+    fn clear_waiting(&self, session_id: &str, sub_id: i64) -> bool {
         let session = session_id.trim();
-        if session.is_empty() || which_bin("hc").is_none() {
+        let Some(hc_path) = (!session.is_empty()).then(|| which_bin("hc")).flatten() else {
             return false;
-        }
-        let (rc, _) = run_cmd("hc", &["label", session, "waiting="]);
-        rc == 0
+        };
+        clear_waiting_if_owned(&hc_path, session, sub_id, NOTIFY_TIMEOUT)
     }
 
     fn notify_terminal(&self, repo_scope: &str, submission: &Submission) -> NotificationResult {
@@ -411,5 +457,120 @@ mod tests {
             !hc_marker.exists(),
             "must not fall back to hc send on timeout"
         );
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn in_flight_exit_75_returns_retryable_without_hc_send_fallback() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let stub_fleet = tmp.path().join("fleet");
+        let hc_marker = tmp.path().join("hc-send-called");
+        let stub_hc = tmp.path().join("hc");
+
+        std::fs::write(
+            &stub_fleet,
+            "#!/bin/sh\necho 'duplicate suppressed (in-flight)'\nexit 75\n",
+        )
+        .expect("write stub fleet");
+        std::fs::write(
+            &stub_hc,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"send\" ]; then touch '{}'; fi\nexit 0\n",
+                hc_marker.display()
+            ),
+        )
+        .expect("write stub hc");
+        for bin in [&stub_fleet, &stub_hc] {
+            let mut perms = std::fs::metadata(bin).expect("metadata").permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(bin, perms).expect("chmod");
+        }
+
+        let sub = Submission {
+            id: 59,
+            commit_sha: "deadbeef".to_owned(),
+            source_ref: "refs/land/sub/deadbeef".to_owned(),
+            agent: "worker".to_owned(),
+            title: "in-flight retry test".to_owned(),
+            proof_ref: String::new(),
+            lane: "default".to_owned(),
+            status: SubmissionStatus::Landed,
+            priority: 0,
+            batch_id: None,
+            landed_sha: Some("abcdef123456".to_owned()),
+            reason: None,
+            notify_session: "t73z".to_owned(),
+            notified_at: None,
+            notify_attempts: 0,
+            notify_after: None,
+            notify_abandoned_at: None,
+            interrupt_count: 0,
+            submitted_at: 1000.0,
+            updated_at: 1001.0,
+            trace_id: None,
+        };
+
+        let res = CompositeNotifier::notify_terminal_with_bins(
+            "repo_alpha-12345678",
+            &sub,
+            Some(&stub_fleet),
+            Some(&stub_hc),
+            Duration::from_secs(5),
+        );
+        assert_eq!(res.outcome, DeliveryOutcome::RetryableFailure);
+        assert!(
+            !hc_marker.exists(),
+            "must not fall back to hc send on exit 75 (in-flight)"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn scoped_wait_label_clears_only_matching_land_label() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let label_log = tmp.path().join("hc-label.log");
+        let state_file = tmp.path().join("waiting.txt");
+        let stub_hc = tmp.path().join("hc");
+
+        std::fs::write(
+            &stub_hc,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"get\" ]; then\n  val=$(cat '{}')\n  printf '{{\"labels\":{{\"waiting\":\"%s\"}}}}\\n' \"$val\"\n  exit 0\nfi\nif [ \"$1\" = \"label\" ]; then\n  printf '%s %s\\n' \"$2\" \"$3\" >> '{}'\n  exit 0\nfi\nexit 0\n",
+                state_file.display(),
+                label_log.display()
+            ),
+        )
+        .expect("write stub hc");
+        let mut perms = std::fs::metadata(&stub_hc).expect("metadata").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&stub_hc, perms).expect("chmod");
+
+        // Different watch label ("job:run-9") must NOT be clobbered by land #58.
+        std::fs::write(&state_file, "job:run-9").expect("write other waiting label");
+        assert!(!clear_waiting_if_owned(
+            &stub_hc,
+            "t73z",
+            58,
+            Duration::from_secs(5),
+        ));
+        assert!(
+            !label_log.exists(),
+            "must not clear unrelated waiting= label"
+        );
+
+        // Matching label ("land:58") IS cleared.
+        std::fs::write(&state_file, "land:58").expect("write matching waiting label");
+        assert!(clear_waiting_if_owned(
+            &stub_hc,
+            "t73z",
+            58,
+            Duration::from_secs(5),
+        ));
+        let recorded = std::fs::read_to_string(&label_log).expect("read label log");
+        assert_eq!(recorded.trim(), "t73z waiting=");
     }
 }

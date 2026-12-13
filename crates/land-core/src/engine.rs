@@ -211,7 +211,7 @@ where
             .git
             .prune_submission_ref(&self.config.mirror_path, &sub.source_ref);
         if !sub.notify_session.is_empty() {
-            let _ = self.notifier.clear_waiting(&sub.notify_session);
+            let _ = self.notifier.clear_waiting(&sub.notify_session, sub.id);
         }
         let _ = self.flush_notifications()?;
         Ok(sub)

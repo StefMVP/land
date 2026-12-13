@@ -210,7 +210,7 @@ pub struct NotificationResult {
 /// Optional terminal wait-label and wake callback port (`fleet signal`, `hc`, or no-op).
 pub trait NotifierPort: Send + Sync {
     fn set_waiting(&self, session_id: &str, sub_id: i64) -> bool;
-    fn clear_waiting(&self, session_id: &str) -> bool;
+    fn clear_waiting(&self, session_id: &str, sub_id: i64) -> bool;
     fn notify_terminal(&self, repo_scope: &str, submission: &Submission) -> NotificationResult;
 }
 
@@ -400,7 +400,7 @@ impl NotifierPort for NoopNotifier {
         false
     }
 
-    fn clear_waiting(&self, _session_id: &str) -> bool {
+    fn clear_waiting(&self, _session_id: &str, _sub_id: i64) -> bool {
         false
     }
 

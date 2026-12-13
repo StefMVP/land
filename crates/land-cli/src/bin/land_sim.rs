@@ -318,7 +318,7 @@ impl NotifierPort for &SimNotifier {
     fn set_waiting(&self, _s: &str, _id: i64) -> bool {
         true
     }
-    fn clear_waiting(&self, _s: &str) -> bool {
+    fn clear_waiting(&self, _s: &str, _id: i64) -> bool {
         true
     }
     fn notify_terminal(&self, _repo_scope: &str, sub: &Submission) -> NotificationResult {
@@ -343,7 +343,7 @@ impl NotifierPort for &BusyNotifier {
     fn set_waiting(&self, _s: &str, _id: i64) -> bool {
         true
     }
-    fn clear_waiting(&self, _s: &str) -> bool {
+    fn clear_waiting(&self, _s: &str, _id: i64) -> bool {
         true
     }
     fn notify_terminal(&self, repo_scope: &str, sub: &Submission) -> NotificationResult {
