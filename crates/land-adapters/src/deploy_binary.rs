@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
+use fs2::FileExt as _;
 use land_core::domain::{CargoBuildMode, LandError, Result, SystemdScope};
 use land_core::ports::{BuildResult, BuilderPort, ReleaseResult, ReleaserPort};
 use land_core::signal::{format_deploy_failure_summary, tail_chars};
@@ -313,6 +314,38 @@ impl CargoReleaseBuilder {
         })
     }
 
+    fn remote_build_script(&self, commit_sha: &str, staged_name: &str) -> String {
+        let bin_q = shell_quote(&self.binary);
+        let flags = self.cargo_build_flags();
+        let sha_q = shell_quote(commit_sha);
+        let staged_q = shell_quote(staged_name);
+        format!(
+            "set -euo pipefail; \
+             export PATH=\"$HOME/.local/share/mise/shims:$HOME/.cargo/bin:$HOME/.local/bin:$PATH\"; \
+             STATE=\"$HOME/.cache/land-deploy/\"{bin_q}; \
+             mkdir -p \"$STATE/target\" \"$STATE/sccache\" \"$STATE/staged\"; \
+             export SCCACHE_DIR=\"${{SCCACHE_DIR:-$STATE/sccache}}\"; \
+             export SCCACHE_CACHE_SIZE=\"${{SCCACHE_CACHE_SIZE:-20G}}\"; \
+             if [ -z \"${{RUSTC_WRAPPER+x}}\" ] && command -v sccache >/dev/null 2>&1; then export RUSTC_WRAPPER=\"sccache\"; fi; \
+             exec 9>\"$STATE/build.lock\"; flock -w 300 9; \
+             WT=\"$STATE/worktree\"; \
+             if [ ! -d \"$WT/.git\" ] && [ ! -f \"$WT/.git\" ]; then \
+               rm -rf \"$WT\"; \
+               git -C \"$STATE/mirror.git\" worktree prune >/dev/null 2>&1 || true; \
+               git -C \"$STATE/mirror.git\" worktree add --quiet --detach \"$WT\" {sha_q}; \
+             else \
+               git -C \"$WT\" checkout --force --detach {sha_q} >/dev/null 2>&1; \
+               git -C \"$WT\" clean -fdx >/dev/null 2>&1; \
+             fi; \
+             cd \"$WT\"; \
+             CARGO_TARGET_DIR=\"$STATE/target\" cargo build {flags}; \
+             TMP_STAGED=\"$STATE/staged/.\"{staged_q}\".$$.tmp\"; \
+             cp -f \"$STATE/target/release/\"{bin_q} \"$TMP_STAGED\"; \
+             chmod 755 \"$TMP_STAGED\"; \
+             mv -f \"$TMP_STAGED\" \"$STATE/staged/\"{staged_q}"
+        )
+    }
+
     #[allow(clippy::too_many_lines)]
     fn build_remote_ssh(
         &self,
@@ -324,7 +357,7 @@ impl CargoReleaseBuilder {
         let bin_q = shell_quote(&self.binary);
         let init_script = format!(
             "set -eu; STATE=\"$HOME/.cache/land-deploy/\"{bin_q}; \
-             mkdir -p \"$STATE/target\" \"$STATE/worktrees\"; \
+             mkdir -p \"$STATE/target\" \"$STATE/sccache\" \"$STATE/staged\"; \
              if [ ! -d \"$STATE/mirror.git/objects\" ]; then git init --bare -q \"$STATE/mirror.git\"; fi; \
              printf '%s\\n' \"$HOME\""
         );
@@ -401,22 +434,9 @@ impl CargoReleaseBuilder {
             });
         }
 
-        let flags = self.cargo_build_flags();
-        let sha_q = shell_quote(commit_sha);
-        let remote_build_script = format!(
-            "set -euo pipefail; \
-             export PATH=\"$HOME/.local/share/mise/shims:$HOME/.cargo/bin:$HOME/.local/bin:$PATH\"; \
-             STATE=\"$HOME/.cache/land-deploy/\"{bin_q}; \
-             mkdir -p \"$STATE/target\" \"$STATE/worktrees\"; \
-             exec 9>\"$STATE/build.lock\"; flock -w 300 9; \
-             WT=\"$(mktemp -d \"$STATE/worktrees/wt.XXXXXX\")\"; \
-             cleanup() {{ git -C \"$STATE/mirror.git\" worktree remove --force \"$WT\" >/dev/null 2>&1 || true; rm -rf \"$WT\" 2>/dev/null || true; }}; \
-             trap cleanup EXIT; \
-             git -C \"$STATE/mirror.git\" worktree prune >/dev/null 2>&1 || true; \
-             git -C \"$STATE/mirror.git\" worktree add --quiet --detach \"$WT\" {sha_q}; \
-             cd \"$WT\"; \
-             CARGO_TARGET_DIR=\"$STATE/target\" cargo build {flags}"
-        );
+        let short_sha: String = commit_sha.chars().take(12).collect();
+        let staged_name = format!("{}-{short_sha}-{}", self.binary, std::process::id());
+        let remote_build_script = self.remote_build_script(commit_sha, &staged_name);
         let ssh_cmd = format!(
             "ssh -o BatchMode=yes -o ConnectTimeout=8 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 {} bash -lc {}",
             shell_quote(host),
@@ -441,8 +461,8 @@ impl CargoReleaseBuilder {
             .tempdir_in(&staging_dir)?;
         let pulled_bin = tmp_pull.path().join(&self.binary);
         let remote_bin = format!(
-            "{host}:{remote_home}/.cache/land-deploy/{}/target/release/{}",
-            self.binary, self.binary
+            "{host}:{remote_home}/.cache/land-deploy/{}/staged/{staged_name}",
+            self.binary
         );
         let scp_out = Command::new("scp")
             .args([
@@ -455,6 +475,22 @@ impl CargoReleaseBuilder {
             ])
             .arg(&pulled_bin)
             .output()?;
+        let cleanup_cmd = format!(
+            "rm -f \"$HOME/.cache/land-deploy/\"{bin_q}\"/staged/\"{}",
+            shell_quote(&staged_name)
+        );
+        let _ = Command::new("ssh")
+            .args([
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=5",
+                host,
+                "sh",
+                "-c",
+                &cleanup_cmd,
+            ])
+            .output();
         if !scp_out.status.success() || !pulled_bin.is_file() {
             let err = String::from_utf8_lossy(&scp_out.stderr);
             return Ok(BuildResult {
@@ -511,6 +547,22 @@ impl CargoReleaseBuilder {
             .clone()
             .unwrap_or_else(|| self.state_dir.join("deploy-target"));
         fs::create_dir_all(&target_dir)?;
+        let lock_file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(target_dir.join(".land-build.lock"))?;
+        lock_file.lock_exclusive()?;
+
+        let sccache_dir = self.state_dir.join("sccache");
+        fs::create_dir_all(&sccache_dir)?;
+        let sccache_s = sccache_dir.to_string_lossy().into_owned();
+        let mut extra_env: Vec<(&str, &str)> =
+            vec![("CARGO_TARGET_DIR", ""), ("SCCACHE_DIR", &sccache_s)];
+        if std::env::var_os("RUSTC_WRAPPER").is_none() && which_bin("sccache").is_some() {
+            extra_env.push(("RUSTC_WRAPPER", "sccache"));
+        }
 
         let cargo_cmd = format!(
             "cd {} && cargo build {}",
@@ -519,13 +571,9 @@ impl CargoReleaseBuilder {
         );
 
         let target_s = target_dir.to_string_lossy().into_owned();
-        let (rc, stdout, stderr, _) = run_with_timeout(
-            &cargo_cmd,
-            self.timeout,
-            None,
-            trace_id,
-            &[("CARGO_TARGET_DIR", &target_s)],
-        )?;
+        extra_env[0].1 = &target_s;
+        let (rc, stdout, stderr, _) =
+            run_with_timeout(&cargo_cmd, self.timeout, None, trace_id, &extra_env)?;
         let combined = format!("{stdout}\n{stderr}");
         if rc != 0 {
             return Ok(BuildResult {
@@ -1047,6 +1095,24 @@ mod tests {
         assert_eq!(
             remote.cargo_build_flags(),
             "--release --bin 'app' --features 'extra'"
+        );
+
+        let script = remote.remote_build_script(
+            "0123456789abcdef0123456789abcdef01234567",
+            "app-0123456789ab-42",
+        );
+        assert!(
+            script.contains("WT=\"$STATE/worktree\""),
+            "must reuse deterministic worktree path for warm Cargo fingerprints"
+        );
+        assert!(
+            script.contains("RUSTC_WRAPPER=\"sccache\""),
+            "must enable sccache when installed"
+        );
+        assert!(script.contains("flock -w 300 9"), "must hold build.lock");
+        assert!(
+            script.contains("mv -f \"$TMP_STAGED\" \"$STATE/staged/\"'app-0123456789ab-42'"),
+            "must stage commit-addressed binary before releasing build.lock"
         );
     }
 }
