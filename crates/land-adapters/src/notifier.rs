@@ -42,13 +42,13 @@ const TIMED_OUT: i32 = 124;
 const SIGNAL_IN_FLIGHT: i32 = 75;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum WaitLabelOwnership {
+pub enum WaitLabelOwnership {
     MatchesOwn,
     OwnedByOther,
     AbsentOrUnknown,
 }
 
-fn inspect_wait_label_ownership(raw_get_json: &str, sub_id: i64) -> WaitLabelOwnership {
+pub fn inspect_wait_label_ownership(raw_get_json: &str, sub_id: i64) -> WaitLabelOwnership {
     let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_get_json) else {
         return WaitLabelOwnership::AbsentOrUnknown;
     };
@@ -146,7 +146,7 @@ fn is_terminal_gone(output: &str) -> bool {
 pub struct CompositeNotifier;
 
 impl CompositeNotifier {
-    fn notify_terminal_with_bins(
+    pub fn notify_terminal_with_bins(
         repo_scope: &str,
         submission: &Submission,
         fleet_bin: Option<&Path>,

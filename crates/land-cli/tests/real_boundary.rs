@@ -1007,3 +1007,167 @@ fn submit_rejects_branch_whose_earlier_commits_would_be_dropped() {
         "squashed commit must queue: {out_one}\n{err_one}"
     );
 }
+
+#[test]
+fn real_fleet_binary_exit_75_in_flight_wire_contract() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    let Some(real_fleet) = land_adapters::which_bin("fleet") else {
+        // Standalone environments without `fleet` on PATH skip the cross-binary wire check.
+        return;
+    };
+    let tmp = tempfile::tempdir()
+        .ok()
+        .unwrap_or_else(|| std::process::abort());
+    let fleet_db = tmp.path().join("fleet.db");
+
+    // Let the real `fleet` binary initialize its own SQLite schema.
+    let init = Command::new(&real_fleet)
+        .args(["status", "--json"])
+        .env("FLEET_DB", &fleet_db)
+        .output()
+        .ok()
+        .unwrap_or_else(|| std::process::abort());
+    assert!(
+        init.status.success() || fleet_db.exists(),
+        "real fleet failed to initialize FLEET_DB: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+
+    let repo_scope = "contract_repo-12345678";
+    let session_id = "t-contract-75";
+    let sub_id = 77_i64;
+    let event_id = land_core::domain::wake_event_id(
+        repo_scope,
+        sub_id,
+        land_core::domain::SubmissionStatus::Landed,
+    );
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+    let live_pid = std::process::id();
+
+    // Seed an active `in-flight` delivery owned by this live process PID.
+    let seed = Command::new("python3")
+        .args([
+            "-c",
+            "import sqlite3, sys; db, sid, eid, ts, pid = sys.argv[1:6]; c = sqlite3.connect(db); c.execute('INSERT INTO signal_deliveries(session_id, event_id, state, created_at_ms, updated_at_ms, error, owner_pid) VALUES (?, ?, ?, ?, ?, NULL, ?)', (sid, eid, 'in-flight', int(ts), int(ts), int(pid))); c.commit()",
+            &fleet_db.to_string_lossy(),
+            session_id,
+            &event_id,
+            &now_ms.to_string(),
+            &live_pid.to_string(),
+        ])
+        .output()
+        .ok()
+        .unwrap_or_else(|| std::process::abort());
+    assert!(
+        seed.status.success(),
+        "seed in-flight row failed: {}",
+        String::from_utf8_lossy(&seed.stderr)
+    );
+
+    // Thin wrapper forwarding to the REAL compiled `fleet` binary with isolated FLEET_DB.
+    let fleet_wrapper = tmp.path().join("fleet-real-wrapper");
+    std::fs::write(
+        &fleet_wrapper,
+        format!(
+            "#!/bin/sh\nexport FLEET_DB='{}'\nexec '{}' \"$@\"\n",
+            fleet_db.display(),
+            real_fleet.display()
+        ),
+    )
+    .ok()
+    .unwrap_or_else(|| std::process::abort());
+    let hc_marker = tmp.path().join("hc-send-called");
+    let stub_hc = tmp.path().join("hc");
+    std::fs::write(
+        &stub_hc,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = \"send\" ]; then touch '{}'; fi\nexit 0\n",
+            hc_marker.display()
+        ),
+    )
+    .ok()
+    .unwrap_or_else(|| std::process::abort());
+    for bin in [&fleet_wrapper, &stub_hc] {
+        let mut perms = std::fs::metadata(bin)
+            .ok()
+            .unwrap_or_else(|| std::process::abort())
+            .permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(bin, perms)
+            .ok()
+            .unwrap_or_else(|| std::process::abort());
+    }
+
+    let sub = land_core::domain::Submission {
+        id: sub_id,
+        commit_sha: "deadbeef1234567890".to_owned(),
+        source_ref: "refs/land/sub/deadbeef".to_owned(),
+        agent: "contract".to_owned(),
+        title: "real binary exit 75 check".to_owned(),
+        proof_ref: String::new(),
+        lane: "default".to_owned(),
+        status: land_core::domain::SubmissionStatus::Landed,
+        priority: 0,
+        batch_id: None,
+        landed_sha: Some("abcdef123456".to_owned()),
+        reason: None,
+        notify_session: session_id.to_owned(),
+        notified_at: None,
+        notify_attempts: 0,
+        notify_after: None,
+        notify_abandoned_at: None,
+        interrupt_count: 0,
+        submitted_at: 1000.0,
+        updated_at: 1001.0,
+        trace_id: None,
+    };
+
+    // 1. Live in-flight claim -> real `fleet signal` exits 75 -> CompositeNotifier returns RetryableFailure without hc send!
+    let r1 = land_adapters::notifier::CompositeNotifier::notify_terminal_with_bins(
+        repo_scope,
+        &sub,
+        Some(&fleet_wrapper),
+        Some(&stub_hc),
+        Duration::from_secs(10),
+    );
+    assert_eq!(
+        r1.outcome,
+        land_core::ports::DeliveryOutcome::RetryableFailure,
+        "expected RetryableFailure from real fleet exit 75, got {r1:?}"
+    );
+    assert!(
+        !hc_marker.exists(),
+        "must never fall back to hc send on real fleet exit 75"
+    );
+
+    // 2. Mark delivered -> real `fleet signal` exits 0 -> CompositeNotifier returns Delivered!
+    let mark = Command::new("python3")
+        .args([
+            "-c",
+            "import sqlite3, sys; db, sid, eid = sys.argv[1:4]; c = sqlite3.connect(db); c.execute(\"UPDATE signal_deliveries SET state = 'delivered' WHERE session_id = ? AND event_id = ?\", (sid, eid)); c.commit()",
+            &fleet_db.to_string_lossy(),
+            session_id,
+            &event_id,
+        ])
+        .output()
+        .ok()
+        .unwrap_or_else(|| std::process::abort());
+    assert!(mark.status.success());
+
+    let r2 = land_adapters::notifier::CompositeNotifier::notify_terminal_with_bins(
+        repo_scope,
+        &sub,
+        Some(&fleet_wrapper),
+        Some(&stub_hc),
+        Duration::from_secs(10),
+    );
+    assert_eq!(
+        r2.outcome,
+        land_core::ports::DeliveryOutcome::Delivered,
+        "expected Delivered from real fleet exit 0, got {r2:?}"
+    );
+}

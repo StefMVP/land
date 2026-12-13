@@ -4,6 +4,13 @@ presets = ["rust-workspace", "testing-playbook", "sim-check"]
 [defaults]
 quiet_pass = true
 
+[check.cargo-lock-sync]
+tier = "pre-submit"
+inputs = ["Cargo.toml", "Cargo.lock", "crates/*/Cargo.toml"]
+cache = "tree-hash"
+cost_hint_s = 1
+run = "cargo metadata --locked --offline --format-version 1 >/dev/null"
+
 [check.repo-guard]
 tier = "pre-submit"
 inputs = ["crates/**", "README.md", "Cargo.toml", "deny.toml"]

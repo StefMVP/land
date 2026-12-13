@@ -3,3 +3,15 @@
 min_bool_fields = 3
 check_stringly_status = true
 strict_unit_dir = true
+
+[[rules]]
+id = "no-unscoped-waiting-label-clear"
+scope = "repo"
+paths = ["crates/**/*.rs"]
+exclude = [
+  "crates/land-adapters/src/notifier.rs",
+  "crates/land-cli/tests/**",
+]
+pattern = '"waiting='
+message = "Never clear or overwrite terminal waiting= labels outside CompositeNotifier's ownership-checked helpers."
+fix = "Route all waiting= label mutations through land_adapters::notifier::CompositeNotifier (set_waiting / clear_waiting)."

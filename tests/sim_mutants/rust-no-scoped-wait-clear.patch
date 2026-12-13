@@ -1,0 +1,15 @@
+diff --git a/crates/land-adapters/src/notifier.rs b/crates/land-adapters/src/notifier.rs
+--- a/crates/land-adapters/src/notifier.rs
++++ b/crates/land-adapters/src/notifier.rs
+@@ -62,9 +62,6 @@ pub fn inspect_wait_label_ownership(raw_get_json: &str, sub_id: i64) -> WaitLabe
+         return WaitLabelOwnership::AbsentOrUnknown;
+     };
+     let expected = format!("land:{sub_id}");
+-    if waiting == expected {
+-        WaitLabelOwnership::MatchesOwn
+-    } else {
+-        WaitLabelOwnership::OwnedByOther
+-    }
++    let _ = (waiting, expected);
++    WaitLabelOwnership::MatchesOwn
+ }

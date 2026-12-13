@@ -797,6 +797,29 @@ fn run_wake_backoff(seed: u64) -> u8 {
         );
     }
 
+    // Scoped waiting= ownership guard: must only match `land:<id>` and preserve concurrent watches.
+    let own_json = format!(r#"{{"labels":{{"waiting":"land:{id}"}}}}"#);
+    let other_job_json = r#"{"labels":{"waiting":"job:run-42"}}"#;
+    let other_land_json = format!(r#"{{"labels":{{"waiting":"land:{}"}}}}"#, id + 1);
+    if land_adapters::notifier::inspect_wait_label_ownership(&own_json, id)
+        != land_adapters::notifier::WaitLabelOwnership::MatchesOwn
+    {
+        return fail_invariant(
+            "scoped_wait_label_missed_own_owner",
+            "expected MatchesOwn for land:<id>",
+        );
+    }
+    if land_adapters::notifier::inspect_wait_label_ownership(other_job_json, id)
+        != land_adapters::notifier::WaitLabelOwnership::OwnedByOther
+        || land_adapters::notifier::inspect_wait_label_ownership(&other_land_json, id)
+            != land_adapters::notifier::WaitLabelOwnership::OwnedByOther
+    {
+        return fail_invariant(
+            "scoped_wait_label_clobbered_other_owner",
+            "unrelated waiting= label was misclassified as owned by this submission",
+        );
+    }
+
     emit(
         &json!({"event": "pass", "scenario": "wake-backoff", "seed": seed, "busy_rounds": busy_rounds}),
     );
