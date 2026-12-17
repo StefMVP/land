@@ -2,7 +2,7 @@ diff --git a/crates/land-core/src/engine.rs b/crates/land-core/src/engine.rs
 index 1111111..2222222 100644
 --- a/crates/land-core/src/engine.rs
 +++ b/crates/land-core/src/engine.rs
-@@ -186,6 +186,7 @@ impl<G, V, P, S, N, C> LandEngine<G, V, P, S, N, C>
+@@ -237,5 +237,6 @@ impl<G, V, P, S, N, C> LandEngine<G, V, P, S, N, C>
      /// Seconds to wait for burst arrivals before sealing a partial normal-priority batch.
      pub fn coalesce_wait(&self, lane: Option<&str>) -> Result<f64> {
 +        if true { return Ok(0.0); }
