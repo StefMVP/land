@@ -971,40 +971,264 @@ fn deploy_failure_first_summary_and_deterministic_env_circuit_breaker() {
     );
 }
 
-#[test]
-fn submit_rejects_branch_whose_earlier_commits_would_be_dropped() {
-    let tmp = tempfile::tempdir()
-        .ok()
-        .unwrap_or_else(|| std::process::abort());
-    let (_origin, wt) = setup_git_pair(tmp.path(), "stack");
+/// A repo with land initialized and `.gitignore` pushed. Returns `(wt, state_dir)`.
+fn init_land_repo(root: &Path, name: &str) -> (PathBuf, PathBuf) {
+    let (_origin, wt) = setup_git_pair(root, name);
     let wt_s = wt.to_string_lossy().into_owned();
-    let (rc, _, _) = run_land(&["init", "--repo", &wt_s, "--no-gate-init"], &[]);
-    assert_eq!(rc, 0);
+    let (rc, out, err) = run_land(&["init", "--repo", &wt_s, "--no-gate-init"], &[]);
+    assert_eq!(rc, 0, "init failed: {out}\n{err}");
     run_git(&wt, &["add", ".gitignore"]);
     run_git(&wt, &["commit", "-m", "ignore .land"]);
     run_git(&wt, &["push", "origin", "main"]);
-    let sd_s = wt.join(".land").to_string_lossy().into_owned();
+    let sd = wt.join(".land");
+    (wt, sd)
+}
 
-    // Land applies only the submitted commit, so the commit below it would be lost.
+/// Set keys in `.land/config.json`.
+fn patch_config(state_dir: &Path, patch: &Value) {
+    let cfg_path = state_dir.join("config.json");
+    let mut cfg: Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap_or_default())
+            .unwrap_or_default();
+    if let (Some(obj), Some(p)) = (cfg.as_object_mut(), patch.as_object()) {
+        for (k, v) in p {
+            obj.insert(k.clone(), v.clone());
+        }
+    }
+    std::fs::write(
+        &cfg_path,
+        serde_json::to_string_pretty(&cfg).unwrap_or_default(),
+    )
+    .ok();
+}
+
+fn write_script(path: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, body).ok();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).ok();
+}
+
+#[test]
+fn submit_squashes_branch_with_several_commits_and_shows_the_squashed_sha() {
+    let tmp = tempfile::tempdir()
+        .ok()
+        .unwrap_or_else(|| std::process::abort());
+    let (wt, sd) = init_land_repo(tmp.path(), "stack");
+    let wt_s = wt.to_string_lossy().into_owned();
+    let sd_s = sd.to_string_lossy().into_owned();
+    let base = run_git(&wt, &["rev-parse", "origin/main"]);
+
+    // Two commits over the base: land squashes them and keeps the last commit's message.
     run_git(&wt, &["checkout", "-b", "two"]);
     make_commit(&wt, "a.txt", "a\n", "commit a");
-    make_commit(&wt, "b.txt", "b\n", "commit b");
-    let (rc_two, out_two, err_two) =
-        run_land(&["--state-dir", &sd_s, "submit", "--repo", &wt_s], &[]);
-    assert_ne!(rc_two, 0, "two-commit branch must be rejected: {out_two}");
+    let tip = make_commit(&wt, "b.txt", "b\n", "feat: commit b");
+    let (rc, out, err) = run_land(&["--state-dir", &sd_s, "submit", "--repo", &wt_s], &[]);
+    assert_eq!(rc, 0, "two-commit branch must queue: {out}\n{err}");
+    let v: Value = serde_json::from_str(&out).unwrap_or_default();
+    let squashed = v["squashed"]["sha"].as_str().unwrap_or_default().to_owned();
+    assert_eq!(
+        squashed.len(),
+        40,
+        "output must show the squashed SHA: {out}"
+    );
+    assert_eq!(v["squashed"]["commits"], 2, "{out}");
+    assert_eq!(v["commit_sha"], squashed.as_str(), "{out}");
     assert!(
-        err_two.contains("would be dropped") && err_two.contains("commit a"),
-        "error must name the dropped commit: {err_two}"
+        err.contains(&squashed),
+        "stderr must name the squashed SHA: {err}"
+    );
+    let mirror = sd.join("mirror.git");
+    let sub_ref = format!("refs/land/sub/{squashed}");
+    assert_eq!(run_git(&mirror, &["rev-parse", &sub_ref]), squashed);
+    assert_eq!(
+        run_git(&wt, &["rev-parse", &format!("{squashed}^{{tree}}")]),
+        run_git(&wt, &["rev-parse", &format!("{tip}^{{tree}}")]),
+        "squashed tree must equal the branch tip tree"
+    );
+    assert_eq!(run_git(&wt, &["rev-parse", &format!("{squashed}^")]), base);
+    assert_eq!(
+        run_git(&wt, &["log", "-1", "--format=%s", &squashed]),
+        "feat: commit b"
+    );
+    // The branch itself is not rewritten.
+    assert_eq!(run_git(&wt, &["rev-parse", "HEAD"]), tip);
+
+    // `--message` replaces the message of the squashed commit.
+    run_git(&wt, &["checkout", "-b", "three", "main"]);
+    make_commit(&wt, "c.txt", "c\n", "wip 1");
+    make_commit(&wt, "d.txt", "d\n", "wip 2");
+    make_commit(&wt, "e.txt", "e\n", "fix: last");
+    let (rc3, out3, err3) = run_land(
+        &[
+            "--state-dir",
+            &sd_s,
+            "submit",
+            "--repo",
+            &wt_s,
+            "--message",
+            "feat: c, d and e",
+        ],
+        &[],
+    );
+    assert_eq!(rc3, 0, "three-commit branch must queue: {out3}\n{err3}");
+    let v3: Value = serde_json::from_str(&out3).unwrap_or_default();
+    assert_eq!(v3["squashed"]["commits"], 3, "{out3}");
+    let sq3 = v3["squashed"]["sha"].as_str().unwrap_or_default();
+    assert_eq!(
+        run_git(&wt, &["log", "-1", "--format=%B", sq3]),
+        "feat: c, d and e"
     );
 
-    // One commit with both changes lands.
-    run_git(&wt, &["reset", "--soft", "origin/main"]);
-    run_git(&wt, &["commit", "-m", "commit a and b"]);
-    let (rc_one, out_one, err_one) =
-        run_land(&["--state-dir", &sd_s, "submit", "--repo", &wt_s], &[]);
-    assert_eq!(
-        rc_one, 0,
-        "squashed commit must queue: {out_one}\n{err_one}"
+    // A single commit is not squashed.
+    run_git(&wt, &["checkout", "-b", "one", "main"]);
+    let one = make_commit(&wt, "f.txt", "f\n", "feat: one");
+    let (rc1, out1, err1) = run_land(&["--state-dir", &sd_s, "submit", "--repo", &wt_s], &[]);
+    assert_eq!(rc1, 0, "{out1}\n{err1}");
+    let v1: Value = serde_json::from_str(&out1).unwrap_or_default();
+    assert!(v1["squashed"].is_null(), "{out1}");
+    assert_eq!(v1["commit_sha"], one.as_str(), "{out1}");
+}
+
+#[test]
+fn fleet_pre_submit_runs_the_command_off_the_submitting_host() {
+    let tmp = tempfile::tempdir()
+        .ok()
+        .unwrap_or_else(|| std::process::abort());
+    let (wt, sd) = init_land_repo(tmp.path(), "offhost");
+    let wt_s = wt.to_string_lossy().into_owned();
+    let sd_s = sd.to_string_lossy().into_owned();
+    let bin = tmp.path().join("bin");
+    std::fs::create_dir_all(&bin).ok();
+    let log = tmp.path().join("fleet.log");
+    let marker = tmp.path().join("ran-locally");
+    // Fake fleet: `route` lists hosts, `job run` records its argv and does not run the command.
+    write_script(
+        &bin.join("fleet"),
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{log}'\ncase \"$1 $2\" in\n  'job run --help') echo '--git-mirror --rev --git-base --backend'; exit 0;;\nesac\nif [ \"$1\" = route ]; then echo mini9; exit 0; fi\nif [ \"$1\" = job ]; then echo 'remote pre-submit ok'; exit 0; fi\nexit 2\n",
+            log = log.display()
+        ),
+    );
+    patch_config(
+        &sd,
+        &serde_json::json!({
+            "pre_submit_cmd": format!("touch {} && echo {{repo}} {{rev}}", marker.display()),
+            "pre_submit_adapter": "fleet",
+        }),
+    );
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    run_git(&wt, &["checkout", "-b", "f"]);
+    let sha = make_commit(&wt, "x.txt", "x\n", "feat: x");
+    let (rc, out, err) = run_land(
+        &["--state-dir", &sd_s, "submit", "--repo", &wt_s],
+        &[("PATH", path.as_str()), ("LAND_SELF_HOST", "selfhost")],
+    );
+    assert_eq!(rc, 0, "fleet pre-submit must pass: {out}\n{err}");
+    assert!(
+        !marker.exists(),
+        "pre_submit_cmd must not run on the submitting host"
+    );
+    let calls = std::fs::read_to_string(&log).unwrap_or_default();
+    let route = calls
+        .lines()
+        .find(|l| l.starts_with("route"))
+        .unwrap_or_default();
+    assert!(
+        route.contains("--exclude selfhost") && route.contains("--exclude local"),
+        "route must exclude the submitting host: {calls}"
+    );
+    let job = calls
+        .lines()
+        .find(|l| l.starts_with("job run") && !l.contains("--help"))
+        .unwrap_or_default();
+    let mirror = sd.join("mirror.git");
+    assert!(
+        job.contains("--backend mini9")
+            && job.contains(&format!("--git-mirror {}", mirror.display()))
+            && job.contains(&format!("--rev {sha}"))
+            && job.contains(&format!("echo . {sha}")),
+        "job must run the command in the fleet checkout of the candidate: {calls}"
+    );
+}
+
+#[test]
+fn pre_submit_waits_for_fleet_capacity_then_fails_clearly_on_timeout() {
+    let tmp = tempfile::tempdir()
+        .ok()
+        .unwrap_or_else(|| std::process::abort());
+    let (wt, sd) = init_land_repo(tmp.path(), "capacity");
+    let wt_s = wt.to_string_lossy().into_owned();
+    let sd_s = sd.to_string_lossy().into_owned();
+    let counter = tmp.path().join("attempts");
+    let hook = tmp.path().join("pre-submit.sh");
+    // Refuse like fleet twice, then pass.
+    write_script(
+        &hook,
+        &format!(
+            "#!/bin/sh\necho x >> '{c}'\nn=$(wc -l < '{c}')\nif [ \"$n\" -le 2 ]; then echo 'Error: no backend admitted job (mini1: insufficient cpus)' >&2; exit 1; fi\nexit 0\n",
+            c = counter.display()
+        ),
+    );
+    patch_config(
+        &sd,
+        &serde_json::json!({ "pre_submit_cmd": hook.to_string_lossy() }),
+    );
+    let env = [
+        ("LAND_CAPACITY_WAIT_SECS", "20"),
+        ("LAND_CAPACITY_BACKOFF_SECS", "0.05"),
+    ];
+    run_git(&wt, &["checkout", "-b", "w"]);
+    make_commit(&wt, "w.txt", "w\n", "feat: w");
+    let (rc, out, err) = run_land(&["--state-dir", &sd_s, "submit", "--repo", &wt_s], &env);
+    assert_eq!(rc, 0, "pre-submit must wait for capacity: {out}\n{err}");
+    let attempts = std::fs::read_to_string(&counter).unwrap_or_default();
+    assert_eq!(attempts.lines().count(), 3, "two refusals then one pass");
+    let waits: Vec<&str> = err.lines().filter(|l| l.contains("capacity")).collect();
+    assert_eq!(waits.len(), 1, "print exactly one wait line: {err}");
+
+    // A real failure is not retried.
+    std::fs::write(&counter, "").ok();
+    write_script(
+        &hook,
+        &format!(
+            "#!/bin/sh\necho x >> '{c}'\necho 'pre-submit FAIL: ruff' >&2\nexit 1\n",
+            c = counter.display()
+        ),
+    );
+    run_git(&wt, &["checkout", "-b", "r", "main"]);
+    make_commit(&wt, "r.txt", "r\n", "feat: r");
+    let (rc_r, out_r, _) = run_land(&["--state-dir", &sd_s, "submit", "--repo", &wt_s], &env);
+    assert_ne!(rc_r, 0, "{out_r}");
+    let attempts_r = std::fs::read_to_string(&counter).unwrap_or_default();
+    assert_eq!(attempts_r.lines().count(), 1, "real failure must not retry");
+
+    // Capacity never frees: fail with a clear message at the bound.
+    write_script(
+        &hook,
+        "#!/bin/sh\necho 'Error: no backend admitted job (mini1: insufficient cpus)' >&2\nexit 1\n",
+    );
+    run_git(&wt, &["checkout", "-b", "t", "main"]);
+    make_commit(&wt, "t.txt", "t\n", "feat: t");
+    let started = Instant::now();
+    let (rc_t, out_t, err_t) = run_land(
+        &["--state-dir", &sd_s, "submit", "--repo", &wt_s],
+        &[
+            ("LAND_CAPACITY_WAIT_SECS", "0.5"),
+            ("LAND_CAPACITY_BACKOFF_SECS", "0.05"),
+        ],
+    );
+    assert!(started.elapsed() < Duration::from_secs(15));
+    assert_ne!(rc_t, 0, "timeout must fail: {out_t}\n{err_t}");
+    let v: Value = serde_json::from_str(&out_t).unwrap_or_default();
+    assert_eq!(v["status"], "precheck_failed", "{out_t}");
+    let reason = v["reason"].as_str().unwrap_or_default();
+    assert!(
+        reason.contains("no fleet capacity") && reason.contains("no backend admitted job"),
+        "timeout must say why: {reason}"
     );
 }
 

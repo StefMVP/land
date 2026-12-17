@@ -469,6 +469,7 @@ mod tests {
             parallel_bisect: false,
             speculative_pipeline: false,
             verify_adapter: VerifyAdapterKind::Local,
+            pre_submit_adapter: VerifyAdapterKind::Local,
             pre_push_gate: PrePushGateMode::Private,
             allow_verify_bypass_gate: false,
             deploy: deploy_build_cmd.map(|build_cmd| DeployConfig {

@@ -33,6 +33,23 @@ pub struct SubmitOptions<'a> {
     pub notify_session: &'a str,
     pub set_waiting_label: bool,
     pub trace_id: Option<&'a str>,
+    /// Message for the squashed commit when `rev` has more than one commit over the branch.
+    pub message: Option<&'a str>,
+}
+
+/// One commit that land wrote from several branch commits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Squashed {
+    pub sha: String,
+    pub commits: usize,
+}
+
+/// A queued submission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubmitOutcome {
+    pub id: i64,
+    pub commit_sha: String,
+    pub squashed: Option<Squashed>,
 }
 
 /// Core PR-less speculative batch merge-queue engine.
@@ -263,23 +280,35 @@ where
     }
 
     /// Push commit from working repo into mirror and enqueue it.
-    pub fn submit_from_repo(&self, repo_path: &Path, opts: &SubmitOptions<'_>) -> Result<i64> {
+    ///
+    /// Land applies only one commit. When `opts.rev` has earlier commits that are not on the
+    /// branch, land squashes them all into one new commit on their merge base and queues that.
+    pub fn submit_from_repo(
+        &self,
+        repo_path: &Path,
+        opts: &SubmitOptions<'_>,
+    ) -> Result<SubmitOutcome> {
+        let earlier = self
+            .git
+            .unlanded_parents(repo_path, &self.config.branch, opts.rev)?;
+        let squashed = if earlier.is_empty() {
+            None
+        } else {
+            let sha = self.git.squash_onto_base(
+                repo_path,
+                &self.config.branch,
+                opts.rev,
+                opts.message,
+            )?;
+            Some(Squashed {
+                sha,
+                commits: earlier.len() + 1,
+            })
+        };
+        let rev = squashed.as_ref().map_or(opts.rev, |s| s.sha.as_str());
         let (commit_sha, title, sub_ref) =
             self.git
-                .push_submission_from_repo(repo_path, &self.config.mirror_path, opts.rev)?;
-        let dropped = self
-            .git
-            .unlanded_parents(repo_path, &self.config.branch, &commit_sha)?;
-        if !dropped.is_empty() {
-            let _ = self
-                .git
-                .prune_submission_ref(&self.config.mirror_path, &sub_ref);
-            return Err(LandError::InvalidArg(format!(
-                "land applies only the submitted commit; these earlier commits are not on {branch} and would be dropped:\n  {list}\nSquash them into one commit (git reset --soft origin/{branch} && git commit), or land the earliest first (land submit --ref <sha> --wait), then rebase and submit the rest.",
-                branch = self.config.branch,
-                list = dropped.join("\n  "),
-            )));
-        }
+                .push_submission_from_repo(repo_path, &self.config.mirror_path, rev)?;
         if is_placeholder_subject(&title) {
             let _ = self
                 .git
@@ -343,7 +372,11 @@ where
         if !opts.notify_session.is_empty() && opts.set_waiting_label {
             let _ = self.notifier.set_waiting(opts.notify_session, sub_id);
         }
-        Ok(sub_id)
+        Ok(SubmitOutcome {
+            id: sub_id,
+            commit_sha,
+            squashed,
+        })
     }
 
     fn maybe_autofix(

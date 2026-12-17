@@ -48,6 +48,10 @@ $ land verify-receipt main
 {"batch_id":1,"ok":true,"reason":"ok","tree_sha":"022807699b9f41d873bb24aae57d9e2b9bf607d3"}
 ```
 
+land queues one commit for each submission. When the ref has more than one commit over the branch, `land submit` squashes them into one new commit on their merge base, with the last commit's message or `--message`. It prints the squashed SHA and does not change your branch.
+
+When the pre-submit command fails only because fleet has no free capacity (`no backend admitted job`), `land submit` prints one line and tries again with backoff (5 s, doubling to 60 s) for up to 30 min (`LAND_CAPACITY_WAIT_SECS`). Then it fails with a clear message.
+
 `land init` is safe to run again. It repairs the config, mirror, signing key and daemon registration. When this machine runs `landd` (the registry file `~/.config/land/repos.toml` exists), `land init` and `land submit` add the repo to it. A queue that `landd` does not know never drains. Use `--local-only` to skip this, and `land run` to drain the queue by hand.
 
 `land doctor` exits 1 when it finds a problem: a queue that waits with no batch running, wakes that are not delivered, a land check that runs `bun run` or `npm run` with no install step (verify runs in a fresh worktree), or a `landd` unit that runs a build output from a checkout.
@@ -73,6 +77,7 @@ Use land when people or agents commit straight to trunk and you want each landin
   "branch": "main",
   "verify_cmd": "./scripts/test.sh",        // runs once per batch
   "pre_submit_cmd": "./scripts/lint.sh",    // runs in `land submit`
+  "pre_submit_adapter": "local",            // "fleet" runs it on another host
   "max_batch": 6,                           // submissions per batch
   "batch_coalesce_seconds": 3.0,            // wait for more submissions
   "verify_adapter": "local",                // "local" or "fleet"
@@ -94,7 +99,7 @@ land works with no other tool installed. Each adapter is used only when its bina
 
 | Adapter | Used for | When it is absent |
 |---|---|---|
-| [`fleet`](https://github.com/StefMVP/fleet) | `verify_adapter: "fleet"` runs verify through `fleet job run` | Verify runs as a local shell command |
+| [`fleet`](https://github.com/StefMVP/fleet) | `verify_adapter: "fleet"` runs verify through `fleet job run`. `pre_submit_adapter: "fleet"` runs `pre_submit_cmd` in a fleet checkout of the candidate on a host other than this one, with `{repo}` set to `.` | Verify runs as a local shell command. A fleet pre-submit fails with a clear message |
 | [`repo-guard`](https://github.com/StefMVP/repo-guard) | `pre_push_gate` checks the batch before the push | The gate passes with no check |
 | `hc` | Tells the submitting session when its commit lands. A call that takes more than 10 s stops, and the wake retries after 60 s, so a busy session never stalls the queue. | No notification is sent |
 

@@ -132,6 +132,10 @@ enum Commands {
         timeout: f64,
         #[arg(long, default_value_t = 2.0)]
         poll_seconds: f64,
+        /// Message for the squashed commit when the ref has more than one commit over the
+        /// branch (default: the last commit's message).
+        #[arg(long)]
+        message: Option<String>,
     },
     /// Show one submission or recent queue status
     Status {
@@ -307,11 +311,12 @@ fn build_engine(
 > {
     let cfg = load_config(state_dir)?;
     let verifier = AdaptiveVerifier::new(cfg.verify_adapter);
+    let pre_submit = ShellPreSubmitAdapter::new(cfg.pre_submit_adapter);
     LandEngine::new(
         cfg,
         CliGitAdapter,
         verifier,
-        ShellPreSubmitAdapter,
+        pre_submit,
         SshKeygenSigner,
         CompositeNotifier,
         SystemClock,
@@ -431,6 +436,7 @@ fn run_cli(cli: Cli) -> Result<u8> {
             wait,
             timeout,
             poll_seconds,
+            message,
         } => {
             let resolved_state = resolve_state_dir_for_repo(&cli.state_dir, Some(&repo));
             let engine = build_engine(&resolved_state)?;
@@ -449,14 +455,15 @@ fn run_cli(cli: Cli) -> Result<u8> {
                 notify_session: &session,
                 set_waiting_label: !wait,
                 trace_id: trace_id.as_deref(),
+                message: message.as_deref(),
             };
             let repo_abs = if repo.is_absolute() {
                 repo
             } else {
                 std::env::current_dir()?.join(repo)
             };
-            let sub_id = match engine.submit_from_repo(&repo_abs, &opts) {
-                Ok(id) => id,
+            let outcome = match engine.submit_from_repo(&repo_abs, &opts) {
+                Ok(outcome) => outcome,
                 Err(LandError::PreSubmitFailed { exit_code, output }) => {
                     emit_compact(&json!({
                         "status": "precheck_failed",
@@ -468,6 +475,15 @@ fn run_cli(cli: Cli) -> Result<u8> {
                 }
                 Err(e) => return Err(e.into()),
             };
+            let sub_id = outcome.id;
+            if let Some(s) = &outcome.squashed {
+                let _ = writeln!(
+                    io::stderr(),
+                    "land: squashed {} commits into {} (the branch is unchanged)",
+                    s.commits,
+                    s.sha
+                );
+            }
 
             // A queue missing from the landd registry never drains: register it now.
             let daemon = ensure_registered(&RepoRegistry::default_path(), &resolved_state)
@@ -499,6 +515,11 @@ fn run_cli(cli: Cli) -> Result<u8> {
                 "notify_session": ns,
                 "trace_id": stored_trace,
                 "daemon": daemon.as_str(),
+                "commit_sha": outcome.commit_sha,
+                "squashed": outcome
+                    .squashed
+                    .as_ref()
+                    .map(|s| json!({"sha": s.sha, "commits": s.commits})),
             });
             if daemon == Registration::NoDaemon {
                 out["hint"] = json!("no landd on this machine: run `land run` to drain the queue");
@@ -612,7 +633,7 @@ fn run_cli(cli: Cli) -> Result<u8> {
                 cfg,
                 CliGitAdapter,
                 verifier,
-                ShellPreSubmitAdapter,
+                ShellPreSubmitAdapter::default(),
                 SshKeygenSigner,
                 CompositeNotifier,
                 SystemClock,

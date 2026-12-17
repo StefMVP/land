@@ -11,6 +11,7 @@ pub mod gate_bootstrap;
 pub mod lock;
 pub mod notifier;
 pub mod pre_push_gate;
+pub mod pre_submit;
 pub mod signer;
 pub mod verifier;
 

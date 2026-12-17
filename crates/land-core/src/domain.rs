@@ -684,6 +684,9 @@ pub struct LandConfig {
     pub speculative_pipeline: bool,
     #[serde(default)]
     pub verify_adapter: VerifyAdapterKind,
+    /// `fleet` runs `pre_submit_cmd` in a `fleet job` on another host, never on the submitting host.
+    #[serde(default)]
+    pub pre_submit_adapter: VerifyAdapterKind,
     #[serde(default)]
     pub pre_push_gate: PrePushGateMode,
     #[serde(default)]

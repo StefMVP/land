@@ -493,6 +493,10 @@ fn init_or_repair_land_inner(opts: &InitOptions, fleet_available: bool) -> Resul
         parallel_bisect: existing.as_ref().is_some_and(|c| c.parallel_bisect),
         speculative_pipeline: existing.as_ref().is_some_and(|c| c.speculative_pipeline),
         verify_adapter,
+        pre_submit_adapter: existing
+            .as_ref()
+            .map(|c| c.pre_submit_adapter)
+            .unwrap_or_default(),
         pre_push_gate,
         allow_verify_bypass_gate: existing
             .as_ref()

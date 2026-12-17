@@ -670,6 +670,57 @@ impl GitPort for CliGitAdapter {
         Ok(out.lines().map(str::to_owned).collect())
     }
 
+    fn squash_onto_base(
+        &self,
+        repo_path: &Path,
+        branch: &str,
+        rev: &str,
+        message: Option<&str>,
+    ) -> Result<String> {
+        let tip = Self::run_git(
+            repo_path,
+            &["rev-parse", "--verify", &format!("{rev}^{{commit}}")],
+        )?;
+        let target = format!("refs/remotes/origin/{branch}");
+        let base = Self::run_git(repo_path, &["merge-base", &target, &tip])?;
+        let message = match message.map(str::trim).filter(|m| !m.is_empty()) {
+            Some(m) => m.to_owned(),
+            None => Self::run_git(repo_path, &["log", "-1", "--format=%B", &tip])?,
+        };
+        let author = Self::run_git(
+            repo_path,
+            &[
+                "log",
+                "-1",
+                "--date=raw",
+                "--format=%an%x00%ae%x00%ad",
+                &tip,
+            ],
+        )?;
+        let mut parts = author.split('\0');
+        let (name, email, date) = (
+            parts.next().unwrap_or_default(),
+            parts.next().unwrap_or_default(),
+            parts.next().unwrap_or_default(),
+        );
+        let tree = format!("{tip}^{{tree}}");
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(repo_path)
+            .args(["commit-tree", &tree, "-p", &base, "-m", &message])
+            .env("GIT_AUTHOR_NAME", name)
+            .env("GIT_AUTHOR_EMAIL", email)
+            .env("GIT_AUTHOR_DATE", date)
+            .output()?;
+        if !out.status.success() {
+            return Err(LandError::Git(format!(
+                "git commit-tree failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    }
+
     fn revert_inputs(
         &self,
         repo_path: &Path,

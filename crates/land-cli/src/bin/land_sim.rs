@@ -234,6 +234,9 @@ impl GitPort for &SimGit {
     fn unlanded_parents(&self, _r: &Path, _b: &str, _c: &str) -> Result<Vec<String>> {
         Ok(Vec::new())
     }
+    fn squash_onto_base(&self, _r: &Path, _b: &str, rev: &str, _m: Option<&str>) -> Result<String> {
+        Ok(rev.to_owned())
+    }
     fn revert_inputs(
         &self,
         _r: &Path,
@@ -400,6 +403,7 @@ fn make_cfg(dir: &Path, coalesce: f64) -> LandConfig {
         parallel_bisect: false,
         speculative_pipeline: false,
         verify_adapter: VerifyAdapterKind::Local,
+        pre_submit_adapter: VerifyAdapterKind::Local,
         pre_push_gate: PrePushGateMode::Disabled,
         allow_verify_bypass_gate: false,
         deploy: None,

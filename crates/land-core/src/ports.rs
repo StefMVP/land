@@ -106,6 +106,17 @@ pub trait GitPort: Send + Sync {
         commit_sha: &str,
     ) -> Result<Vec<String>>;
 
+    /// Write one commit with the tree of `rev` on top of `merge-base(origin/<branch>, rev)`.
+    /// It keeps the author of `rev` and uses `message`, or else the full message of `rev`.
+    /// It changes no refs. Returns the new SHA.
+    fn squash_onto_base(
+        &self,
+        repo_path: &Path,
+        branch: &str,
+        rev: &str,
+        message: Option<&str>,
+    ) -> Result<String>;
+
     /// Inputs for the silent-revert guard: the message and `commit^..commit` line changes of
     /// `commit_sha` in `repo_path`, plus the non-merge commits in `commit^`'s history committed at
     /// or after `since` (Unix seconds) that touch the same paths. A root commit has none.

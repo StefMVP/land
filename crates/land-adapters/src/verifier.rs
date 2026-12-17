@@ -1,11 +1,11 @@
-//! Local shell and optional `fleet job run` verifier adapters, plus pre-submit adapter.
+//! Local shell and optional `fleet job run` verifier adapters.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::Instant;
 
 use land_core::domain::{Result, VerifyAdapterKind, WorktreeMode};
-use land_core::ports::{PreSubmitPort, PreSubmitResult, VerifierPort, VerifyRequest, VerifyResult};
+use land_core::ports::{VerifierPort, VerifyRequest, VerifyResult};
 use land_git::worktree::EphemeralWorktree;
 
 use crate::which_bin;
@@ -208,47 +208,7 @@ impl VerifierPort for AdaptiveVerifier {
     }
 }
 
-/// Runs fast local `pre_submit_cmd` stripping `GIT_*` env variables (so hooks/worktrees don't leak).
-#[derive(Debug, Default, Clone, Copy)]
-pub struct ShellPreSubmitAdapter;
-
-impl PreSubmitPort for ShellPreSubmitAdapter {
-    fn run_pre_submit(
-        &self,
-        repo_path: &Path,
-        cmd_template: &str,
-        commit_sha: &str,
-        branch: &str,
-        mirror_path: &Path,
-        trace_id: Option<&str>,
-    ) -> Result<PreSubmitResult> {
-        let cmd = cmd_template
-            .replace("{repo}", &repo_path.to_string_lossy())
-            .replace("{rev}", commit_sha)
-            .replace("{branch}", branch)
-            .replace("{mirror}", &mirror_path.to_string_lossy());
-        let mut proc = Command::new("sh");
-        proc.args(["-c", &cmd]).current_dir(repo_path);
-        for (k, _) in std::env::vars() {
-            if k.starts_with("GIT_") {
-                proc.env_remove(&k);
-            }
-        }
-        if let Some(tid) = trace_id.map(str::trim).filter(|s| !s.is_empty()) {
-            proc.env("FLEET_TRACE_ID", tid);
-        }
-        let out = proc.output()?;
-        let combined = format!(
-            "{}\n{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        Ok(PreSubmitResult {
-            exit_code: out.status.code().unwrap_or(1),
-            output: combined.trim().to_owned(),
-        })
-    }
-}
+pub use crate::pre_submit::ShellPreSubmitAdapter;
 
 #[cfg(test)]
 mod tests {
