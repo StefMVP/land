@@ -12,7 +12,7 @@ state_paths = [
 
 [[target]]
 id = "rust-land-lifecycle"
-cmd = ["env", "CARGO_TARGET_DIR=target/sim-lifecycle", "cargo", "run", "--quiet", "--bin", "land-sim", "--", "--scenario", "lifecycle", "--seed", "{seed}"]
+cmd = ["cargo", "run", "--quiet", "--bin", "land-sim", "--", "--scenario", "lifecycle", "--seed", "{seed}"]
 sources = [
     "crates/land-core/src/domain.rs",
     "crates/land-core/src/store.rs",
@@ -27,7 +27,7 @@ mutants = [
 
 [[target]]
 id = "rust-land-coalesce"
-cmd = ["env", "CARGO_TARGET_DIR=target/sim-coalesce", "cargo", "run", "--quiet", "--bin", "land-sim", "--", "--scenario", "coalesce", "--seed", "{seed}"]
+cmd = ["cargo", "run", "--quiet", "--bin", "land-sim", "--", "--scenario", "coalesce", "--seed", "{seed}"]
 sources = [
     "crates/land-core/src/store.rs",
     "crates/land-core/src/engine.rs",
@@ -41,7 +41,7 @@ mutants = [
 
 [[target]]
 id = "rust-land-deploy"
-cmd = ["env", "CARGO_TARGET_DIR=target/sim-deploy", "cargo", "run", "--quiet", "--bin", "land-sim", "--", "--scenario", "deploy", "--seed", "{seed}"]
+cmd = ["cargo", "run", "--quiet", "--bin", "land-sim", "--", "--scenario", "deploy", "--seed", "{seed}"]
 sources = [
     "crates/land-core/src/store.rs",
     "crates/land-core/src/deploy.rs",
@@ -55,7 +55,7 @@ mutants = [
 
 [[target]]
 id = "rust-land-pipeline"
-cmd = ["env", "CARGO_TARGET_DIR=target/sim-pipeline", "cargo", "run", "--quiet", "--bin", "land-sim", "--", "--scenario", "pipeline", "--seed", "{seed}"]
+cmd = ["cargo", "run", "--quiet", "--bin", "land-sim", "--", "--scenario", "pipeline", "--seed", "{seed}"]
 sources = [
     "crates/land-core/src/store.rs",
     "crates/land-core/src/engine.rs",
@@ -69,7 +69,7 @@ mutants = [
 
 [[target]]
 id = "rust-land-prepush-gate"
-cmd = ["env", "CARGO_TARGET_DIR=target/sim-prepush-gate", "cargo", "run", "--quiet", "--bin", "land-sim", "--", "--scenario", "pre-push-gate", "--seed", "{seed}"]
+cmd = ["cargo", "run", "--quiet", "--bin", "land-sim", "--", "--scenario", "pre-push-gate", "--seed", "{seed}"]
 sources = [
     "crates/land-core/src/engine.rs",
     "crates/land-core/src/ports.rs",
@@ -83,7 +83,7 @@ mutants = [
 
 [[target]]
 id = "rust-land-wake-backoff"
-cmd = ["env", "CARGO_TARGET_DIR=target/sim-wake-backoff", "cargo", "run", "--quiet", "--bin", "land-sim", "--", "--scenario", "wake-backoff", "--seed", "{seed}"]
+cmd = ["cargo", "run", "--quiet", "--bin", "land-sim", "--", "--scenario", "wake-backoff", "--seed", "{seed}"]
 sources = [
     "crates/land-core/src/domain.rs",
     "crates/land-core/src/store.rs",
@@ -101,7 +101,7 @@ mutants = [
 
 [[target]]
 id = "rust-land-burst-conflict"
-cmd = ["env", "CARGO_TARGET_DIR=target/sim-burst-conflict", "cargo", "run", "--quiet", "--bin", "land-sim", "--", "--scenario", "burst-conflict", "--seed", "{seed}"]
+cmd = ["cargo", "run", "--quiet", "--bin", "land-sim", "--", "--scenario", "burst-conflict", "--seed", "{seed}"]
 sources = [
     "crates/land-core/src/store.rs",
     "crates/land-core/src/engine.rs",

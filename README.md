@@ -50,8 +50,6 @@ $ land verify-receipt main
 
 land queues one commit for each submission. When the ref has more than one commit over the branch, `land submit` squashes them into one new commit on their merge base, with the last commit's message or `--message`. It prints the squashed SHA and does not change your branch.
 
-When the pre-submit command fails only because fleet has no free capacity (`no backend admitted job`), `land submit` prints one line and tries again with backoff (5 s, doubling to 60 s) for up to 30 min (`LAND_CAPACITY_WAIT_SECS`). Then it fails with a clear message.
-
 `land init` is safe to run again. It repairs the config, mirror, signing key and daemon registration. When this machine runs `landd` (the registry file `~/.config/land/repos.toml` exists), `land init` and `land submit` add the repo to it. A queue that `landd` does not know never drains. Use `--local-only` to skip this, and `land run` to drain the queue by hand.
 
 `land doctor` exits 1 when it finds a problem: a queue that waits with no batch running, wakes that are not delivered, a land check that runs `bun run` or `npm run` with no install step (verify runs in a fresh worktree), or a `landd` unit that runs a build output from a checkout.
@@ -80,14 +78,19 @@ Use land when people or agents commit straight to trunk and you want each landin
   "pre_submit_adapter": "local",            // "fleet" runs it on another host
   "max_batch": 6,                           // submissions per batch
   "batch_coalesce_seconds": 3.0,            // wait for more submissions
+  "burst_coalesce_seconds": 5.0,            // extra wait when queue has >1 item
+  "parallel_bisect": false,                 // bisect failing halves in parallel
+  "speculative_pipeline": false,            // verify next batch on top of current
   "verify_adapter": "local",                // "local" or "fleet"
   "pre_push_gate": "private",               // "disabled", "private" or "strict_public"
-  "deploy": {                               // optional
-    "env": "staging",
-    "build_cmd": "./scripts/build.sh",
-    "release_cmd": "./scripts/release.sh",
-    "coalesce_seconds": 30.0,               // build only the latest landed SHA
-    "max_failures": 3                       // stop after 3 failed deploys in a row
+  "environments": {                         // optional post-land deploy targets
+    "staging": {
+      "auto": true,
+      "builder": { "kind": "shell", "cmd": "./scripts/build.sh" },
+      "releaser": { "kind": "shell", "cmd": "./scripts/release.sh" },
+      "coalesce_seconds": 30.0,             // build only the latest landed SHA
+      "max_failures": 3                     // stop after 3 failed deploys in a row
+    }
   }
 }
 ```
@@ -99,9 +102,9 @@ land works with no other tool installed. Each adapter is used only when its bina
 
 | Adapter | Used for | When it is absent |
 |---|---|---|
-| [`fleet`](https://github.com/StefMVP/fleet) | `verify_adapter: "fleet"` runs verify through `fleet job run`. `pre_submit_adapter: "fleet"` runs `pre_submit_cmd` in a fleet checkout of the candidate on a host other than this one, with `{repo}` set to `.` | Verify runs as a local shell command. A fleet pre-submit fails with a clear message |
+| [`fleet`](https://github.com/StefMVP/fleet) | `verify_adapter: "fleet"` runs verify through `fleet job run`. `pre_submit_adapter: "fleet"` runs `pre_submit_cmd` in a fleet checkout of the candidate on a host other than this one, with `{repo}` set to `.`. When a fleet pre-submit fails only because fleet has no free capacity (`no backend admitted job`), `land submit` prints one line and tries again with backoff (5 s, doubling to 60 s) for up to 30 min (`LAND_CAPACITY_WAIT_SECS`). | Verify runs as a local shell command. A fleet pre-submit fails with a clear message |
 | [`repo-guard`](https://github.com/StefMVP/repo-guard) | `pre_push_gate` checks the batch before the push | The gate passes with no check |
-| `hc` | Tells the submitting session when its commit lands. A call that takes more than 10 s stops, and the wake retries after 60 s, so a busy session never stalls the queue. | No notification is sent |
+| `hc` | Optional session-notification CLI that wakes the submitting session when its commit lands or fails. A slow transport call times out cleanly and retries with backoff so a busy session never stalls the queue. | No notification is sent |
 
 </details>
 
@@ -124,8 +127,8 @@ The deploy worker builds the latest landed SHA and skips older ones. `land rollb
 - **Receipts.** Each receipt is an Ed25519 `SSHSIG` signature from `ssh-keygen -Y sign` with namespace `land-receipt-v1`. `land verify-receipt` checks it against the tree. The receipt is stored in `refs/notes/land-receipts` and records the base, commit and tree SHAs.
 - **Push.** `git push --atomic --force-with-lease` updates trunk only when it still points at the verified base. Trunk and receipt notes go in one atomic push.
 - **Code.** All crates set `unsafe_code = "forbid"`. Clippy denies `unwrap`, `expect` and `panic`. `cargo-deny` checks licenses and advisories.
-- **Models.** The TLA+ models `proofs/LandQueue.tla` and `proofs/DeployEngine.tla` check queue safety, cancel and ref cleanup, and deploy state transitions. Run `scripts/run-tlc-proofs.sh`.
-- **Simulation.** `sim.toml` runs 5 seeded `sim-check` scenarios (`lifecycle`, `coalesce`, `deploy`, `pipeline`, `pre-push-gate`). Each scenario has guard-off mutant patches that the run must catch.
+- **Models.** Two TLA+ models (`proofs/LandQueue.tla` and `proofs/DeployEngine.tla`, 4 safe and unsafe configs) check queue safety, cancel and ref cleanup, and deploy state transitions. Run `scripts/run-tlc-proofs.sh`.
+- **Simulation.** `sim.toml` runs 7 seeded `sim-check` scenarios (`lifecycle`, `coalesce`, `deploy`, `pipeline`, `pre-push-gate`, `wake-backoff`, `burst-conflict`) with 8 guard-off mutant patches that the run must catch.
 - **Property tests.** `ephyra-labs/` runs coverage-guided property tests against the core state machines.
 
 </details>

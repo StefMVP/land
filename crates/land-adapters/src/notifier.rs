@@ -300,7 +300,7 @@ mod tests {
             &["30"],
             Duration::from_millis(200),
         );
-        assert_eq!(rc, TIMED_OUT);
+        assert_eq!(rc, 124);
         assert!(out.contains("timed out"));
         assert!(start.elapsed() < Duration::from_secs(5));
     }
@@ -318,10 +318,8 @@ mod tests {
 
     #[test]
     #[allow(clippy::expect_used)]
-    fn notify_timeout_is_30s_and_fleet_signal_receives_event_id() {
+    fn fleet_signal_receives_event_id() {
         use std::os::unix::fs::PermissionsExt;
-
-        assert_eq!(NOTIFY_TIMEOUT, Duration::from_secs(30));
 
         let tmp = tempfile::tempdir().expect("tempdir");
         let argv_log = tmp.path().join("fleet-signal-argv.log");
